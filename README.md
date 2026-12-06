@@ -956,6 +956,24 @@ and the four PPT-style tables `ppt_forecast.csv`, `ppt_medium.csv`,
 `ppt_first_entries.csv`, and `ppt_tokens.csv`. It does not generate plots; the
 existing optional LLM analyzer remains opt-in.
 
+Use `--price-impact-test` to replay extreme hourly energy prices against the saved
+forecaster. This works with `--input` or `--batch`, or with the Python keyword
+`price_impact_test=True`.
+
+```powershell
+python src/evaluate.py --input output/my_experiment --price-impact-test
+```
+
+For each original non-Medium three-hour window, the evaluator holds other hours
+at their original prices. Low windows receive quotes of zero and 1% of the zone's
+highest valid hourly price before the forecast origin. High windows receive that
+maximum and twice the maximum. The output distinguishes forecasts that enter
+Medium, cross it, stay on the original side for every applicable quote, or cannot
+be assessed. `price_impact_windows.csv` contains both quotes and their predicted
+loads. `weak_price_impact_windows.csv` lists windows that stayed on the original
+side, and `price_impact_summary.csv` gives their share of assessed non-Medium
+windows by batch, dataset, model, origin and zone.
+
 To compare multiple experiment batches, use unique labels and a separate output:
 
 ```powershell

@@ -224,16 +224,20 @@ def load_forecast_context(directory: Path) -> dict:
             "model_ids": model_ids, "model_provenance": manifest.get("model_provenance") or {}}
 
 
-def find_forecast_context(control_path: Path, cache: dict[Path, dict]) -> dict | None:
+def adjacent_forecaster_directory(control_path: Path) -> Path | None:
     # Prefer the adjacent saved forecaster, rather than stale absolute paths from another host.
     for parent in list(control_path.parents)[:4]:
         candidate = parent / "forecaster"
         if (candidate / "forecaster_manifest.json").exists() or (candidate / "evaluation" / "forecast_details").is_dir():
-            candidate = candidate.resolve()
-            if candidate not in cache:
-                cache[candidate] = load_forecast_context(candidate)
-            return cache[candidate]
+            return candidate.resolve()
     return None
+
+
+def find_forecast_context(control_path: Path, cache: dict[Path, dict]) -> dict | None:
+    directory = adjacent_forecaster_directory(control_path)
+    if directory is not None and directory not in cache:
+        cache[directory] = load_forecast_context(directory)
+    return cache.get(directory) if directory is not None else None
 
 
 def pairing_metadata(control: dict, context: dict | None) -> dict:

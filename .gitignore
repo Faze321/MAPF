@@ -19,6 +19,7 @@ tmp/
 .agents/
 .codex/
 tests/
+/src/tests/
 
 # Dataset
 /data/

@@ -1,7 +1,7 @@
 """Offline result analysis. Run: python src/evaluate.py --input output/my_experiment.
 
-No forecasting models or provider clients are loaded. An optional callable can
-perform future LLM analysis of each completed control result.
+The optional price-impact test replays saved forecasts. An optional analyzer
+can perform LLM analysis of each completed control result.
 """
 
 from __future__ import annotations
@@ -19,16 +19,22 @@ import pandas as pd
 
 from src.agents.usage import cache_usage_fields, summarize_cache_usage
 from src.evaluation.artifacts import (
+    adjacent_forecaster_directory,
     bias_metadata,
     clean_json,
     dataset_metadata,
-    find_forecast_context,
     load_forecast_context,
     pairing_metadata,
     read_json,
     timestamp,
 )
 from src.evaluation.comparison import build_comparisons
+from src.evaluation.price_impact_report import (
+    PRICE_IMPACT_TABLES,
+    build_price_impact_tables,
+    price_impact_csv_frame,
+    render_price_impact_section,
+)
 from src.evaluation.usage import build_usage_tables, extract_usage_details, summarize_usage
 from src.evaluation.windows import build_window_tables, extract_window_rounds, summarize_windows
 from src.metrics import evaluate_forecaster
@@ -322,7 +328,7 @@ def _ppt_tables(runs: list[dict], windows: list[dict], rounds: list[dict], commo
 
 
 def _evaluate_inputs(inputs: Mapping[str, Path | str], *, analyzer: AgentAnalyzer | None,
-                     section: str, multiple: bool) -> dict[str, Any]:
+                     section: str, multiple: bool, price_impact_test: bool) -> dict[str, Any]:
     if section not in ("all", "forecaster", "agent"):
         raise ValueError(f"Unknown section: {section}")
     if not inputs:
@@ -338,15 +344,30 @@ def _evaluate_inputs(inputs: Mapping[str, Path | str], *, analyzer: AgentAnalyze
         if not root.is_dir():
             raise ValueError(f"Input directory does not exist: {root}")
     forecast_runs, frames, agent_runs, windows, calls, rounds, audits = [], [], [], [], [], [], []
-    contexts: dict[Path, dict] = {}
+    contexts: dict[Path, dict | None] = {}
+    input_errors = []
+
+    def forecast_context(directory: Path | None, label: str) -> dict | None:
+        if directory is None:
+            return None
+        if directory not in contexts:
+            try:
+                contexts[directory] = load_forecast_context(directory)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                if not price_impact_test:
+                    raise
+                contexts[directory] = None
+                input_errors.append({"batch": label, "path": str(directory), "reason": str(exc)})
+        return contexts[directory]
+
     for label, root in roots.items():
         if section != "agent":
             detail_dirs = sorted({p.parent for p in root.rglob("zone_*_forecast_vs_actual.csv")})
             for detail_dir in detail_dirs:
                 directory = detail_dir.parent.parent.resolve()
-                if directory not in contexts:
-                    contexts[directory] = load_forecast_context(directory)
-                context = contexts[directory]
+                context = forecast_context(directory, label)
+                if context is None:
+                    continue
                 frame = context["frame"].copy()
                 meta = {"batch": label, **context["metadata"]}
                 run_id = str(detail_dir.relative_to(root))
@@ -359,11 +380,14 @@ def _evaluate_inputs(inputs: Mapping[str, Path | str], *, analyzer: AgentAnalyze
                 frames.append(frame)
         if section != "forecaster":
             for path in sorted(root.rglob("control_results.json")):
-                raw = read_json(path)
-                context = find_forecast_context(path, contexts)
+                context = forecast_context(adjacent_forecaster_directory(path), label)
                 try:
+                    raw = read_json(path)
                     analysis = evaluate_agent(raw, analyzer=analyzer)
-                except (ValueError, KeyError, TypeError) as exc:
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    if price_impact_test and analyzer is None:
+                        input_errors.append({"batch": label, "path": str(path), "reason": str(exc)})
+                        continue
                     raise ValueError(f"Cannot evaluate {path}: {exc}") from exc
                 meta = {"batch": label, **dataset_metadata((context or {}).get("manifest", {}), raw),
                         "backend": raw.get("backend"), "agent_mode": raw.get("agent_mode"),
@@ -389,9 +413,18 @@ def _evaluate_inputs(inputs: Mapping[str, Path | str], *, analyzer: AgentAnalyze
                 calls.extend(run_calls)
                 rounds.extend(run_rounds)
                 agent_runs.append(analysis)
-    if not forecast_runs and not agent_runs:
+    impact_tables = {}
+    if price_impact_test:
+        from src.evaluation.price_impact import run_price_impact
+
+        replay_cache = {} if len(roots) > 1 else None
+        impact_rows = [row for label, root in roots.items()
+                       for row in run_price_impact(label, root, replay_cache=replay_cache)]
+        impact_tables = build_price_impact_tables(impact_rows)
+    if not forecast_runs and not agent_runs and not impact_tables.get("price_impact_windows"):
         raise ValueError(f"No {section} result artifacts found under the input directories")
     tables = build_window_tables(windows)
+    tables.update(impact_tables)
     tables.update(build_usage_tables(calls, rounds))
     for name in ("forecast_by_dataset", "forecast_by_origin", "forecast_by_zone_origin", "ppt_forecast", "forecast_conflicts"):
         tables[name] = []
@@ -461,20 +494,31 @@ def _evaluate_inputs(inputs: Mapping[str, Path | str], *, analyzer: AgentAnalyze
                   "by_model_and_mode": [{**meta, **summarize_agents(group)} for meta, group in _group_rows(agent_runs, group_keys)]},
         "comparison": comparison, "tables": tables,
     }
+    if price_impact_test:
+        report["definitions"] = {**DEFINITIONS,
+            "price_impact": "For each verified R0 window, apply two absolute hourly energy prices only to that window. "
+                            "H is the highest valid hourly energy price for the same zone before the forecast origin. "
+                            "Low windows use 0 and 0.01H, high windows use H and 2H.",
+            "weak_price_impact_pct": "100 * weak / (entered Medium + crossed Medium + weak). "
+                                     "Null when no non-Medium window has a determined outcome."}
+    if input_errors:
+        report["price_impact_input_errors"] = input_errors
     return clean_json(report)
 
 
 def evaluate_directory(input_dir: Path | str, *, analyzer: AgentAnalyzer | None = None,
-                       section: str = "all") -> dict[str, Any]:
+                       section: str = "all", price_impact_test: bool = False) -> dict[str, Any]:
     """Analyze one directory, retaining the original public result fields."""
     root = Path(input_dir).resolve()
-    return _evaluate_inputs({root.name: root}, analyzer=analyzer, section=section, multiple=False)
+    return _evaluate_inputs({root.name: root}, analyzer=analyzer, section=section, multiple=False,
+                            price_impact_test=price_impact_test)
 
 
 def evaluate_experiments(inputs: Mapping[str, Path | str], *, analyzer: AgentAnalyzer | None = None,
-                         section: str = "all") -> dict[str, Any]:
+                         section: str = "all", price_impact_test: bool = False) -> dict[str, Any]:
     """Compare labelled batches on verified common runs; labels do not verify LLM IDs."""
-    return _evaluate_inputs(inputs, analyzer=analyzer, section=section, multiple=True)
+    return _evaluate_inputs(inputs, analyzer=analyzer, section=section, multiple=True,
+                            price_impact_test=price_impact_test)
 
 
 def _markdown_table(rows: list[dict], columns: list[str] | None = None) -> str:
@@ -552,6 +596,11 @@ def render_evaluation_report(report: dict[str, Any]) -> str:
         ("每轮平均 tokens 与缓存命中（共同样本）", "ppt_tokens", None),
     ):
         sections.extend([f"## {title}", _markdown_table(views.get(name, tables.get(name, [])), columns)])
+    if "price_impact_summary" in tables:
+        sections.extend(render_price_impact_section(tables, _markdown_table))
+        if report.get("price_impact_input_errors"):
+            sections.extend(["以下产物缺少可用的常规评估数据。已能识别的 R0 窗口仍纳入电价诊断。",
+                             _markdown_table(report["price_impact_input_errors"])])
     sections.extend(["new 指原始非 Medium、当前轮为 Medium；相邻轮次进入/退出和首次进入另表统计。控制轮次与 Agent 内部讨论轮次分别计数。",
                      "每轮均值以共同样本的运行数为分母；明确成功早停后的轮次为零调用，缺失记录为未知。缓存命中 tokens 已包含在输入 tokens 中。"])
     usage = tables.get("usage_by_mode", [])
@@ -615,6 +664,15 @@ def write_evaluation(report: dict[str, Any], output_dir: Path | str) -> Path:
         ],
     }
     tables.update({f"{name}.csv": rows for name, rows in report.get("tables", {}).items()})
+    # Refresh optional diagnostic files alongside the JSON, including empty lists.
+    for name in PRICE_IMPACT_TABLES:
+        filename = f"{name}.csv"
+        if filename in tables:
+            price_impact_csv_frame(name, tables.pop(filename)).to_csv(
+                output / filename, index=False, encoding="utf-8-sig"
+            )
+        else:
+            (output / filename).unlink(missing_ok=True)
     # Retire only the known generated tables, leaving source data and user files alone.
     for filename in ("revenue_by_dataset.csv", "revenue_by_dataset_model_mode.csv",
                      "revenue_by_origin_model_mode.csv", "revenue_by_zone.csv"):
@@ -638,6 +696,8 @@ def main() -> None:
     source.add_argument("--batch", action="append", metavar="LABEL=PATH", help="Repeat to compare labelled experiment directories")
     parser.add_argument("--output", type=Path, help="Default: <input>/analysis")
     parser.add_argument("--section", choices=("all", "forecaster", "agent"), default="all")
+    parser.add_argument("--price-impact-test", action="store_true",
+                        help="Replay two directional extreme energy prices for each non-Medium R0 window")
     parser.add_argument("--agent-analyzer", help="Optional callable module:function for LLM analysis")
     args = parser.parse_args()
     analyzer = None
@@ -659,11 +719,13 @@ def main() -> None:
             if not separator or not label.strip() or not path.strip() or label in inputs:
                 parser.error("Each --batch must be a unique LABEL=PATH")
             inputs[label] = Path(path)
-        report = evaluate_experiments(inputs, analyzer=analyzer, section=args.section)
+        report = evaluate_experiments(inputs, analyzer=analyzer, section=args.section,
+                                      price_impact_test=args.price_impact_test)
         destination = args.output
     else:
         input_dir = args.input or Path("output")
-        report = evaluate_directory(input_dir, analyzer=analyzer, section=args.section)
+        report = evaluate_directory(input_dir, analyzer=analyzer, section=args.section,
+                                    price_impact_test=args.price_impact_test)
         destination = args.output or input_dir / "analysis"
     target = write_evaluation(report, destination)
     print(f"Evaluated {len(report['forecaster']['runs'])} forecaster runs and "

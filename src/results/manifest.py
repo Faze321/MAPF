@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,7 @@ class ForecasterBundle:
     forecast_parameters: dict[str, Any]
     outputs: dict[str, Path]
     scenario_artifacts: dict[str, NativeForecasterArtifact]
+    zone_errors: dict[str, str] = field(default_factory=dict)
 
 
 def resolve_forecaster_output_dir(
@@ -111,7 +112,27 @@ def build_agent_manifest(
     }
 
 
-def load_forecaster_bundle(path: Path | str) -> ForecasterBundle:
+def _validated_zone_artifact(payload: dict, zone_id: str, forecast_parameters: dict, model_ids: dict) -> NativeForecasterArtifact:
+    artifact = NativeForecasterArtifact.from_dict(payload)
+    metadata = artifact.metadata()
+    if "zone" in payload and str(payload["zone"]) != zone_id:
+        raise ValueError(f"Forecaster artifact zone identity differs from the manifest for zone {zone_id}")
+    if artifact.forecast_parameters.get("validation_bias", False) is not forecast_parameters["validation_bias"]:
+        raise ValueError(f"Forecaster artifact validation_bias differs from the manifest for zone {zone_id}")
+    if artifact.forecast_parameters.get("validation_days") != forecast_parameters.get("validation_days"):
+        raise ValueError(f"Forecaster artifact validation_days differs from the manifest for zone {zone_id}")
+    if metadata.get("backend") != forecast_parameters["backend"]:
+        raise ValueError(f"Forecaster artifact backend differs from the manifest for zone {zone_id}")
+    if pd.Timestamp(metadata.get("forecast_origin")) != pd.Timestamp(forecast_parameters["forecast_origin"]):
+        raise ValueError(f"Forecaster artifact origin differs from the manifest for zone {zone_id}")
+    if float(artifact.forecast_parameters.get("diurnal_blend_alpha", float("nan"))) != forecast_parameters["diurnal_blend_alpha"]:
+        raise ValueError(f"Forecaster artifact blend alpha differs from the manifest for zone {zone_id}")
+    if (model_ids or metadata.get("model_id")) and metadata.get("model_id") != model_ids.get(zone_id):
+        raise ValueError(f"Forecaster artifact model ID differs from the manifest for zone {zone_id}")
+    return artifact
+
+
+def load_forecaster_bundle(path: Path | str, *, allow_unavailable_zones: bool = False) -> ForecasterBundle:
     output_dir = resolve_forecaster_output_dir(Path("."), path)
     manifest_path = output_dir / "forecaster_manifest.json"
     if not manifest_path.is_file():
@@ -172,12 +193,6 @@ def load_forecaster_bundle(path: Path | str) -> ForecasterBundle:
     raw_scenario_artifacts = model_payload.get("artifacts") if isinstance(model_payload, dict) else None
     if not isinstance(raw_scenario_artifacts, dict):
         raise ValueError("Forecaster artifact is missing per-zone artifacts")
-    scenario_artifacts = {
-        str(zone_id): NativeForecasterArtifact.from_dict(payload)
-        for zone_id, payload in raw_scenario_artifacts.items()
-        if isinstance(payload, dict)
-    }
-
     selected_ids = selected_zones["zone_id"].astype(str).tolist()
     context_ids = [str(context.get("zone_id")) for context in contexts]
     manifest_ids = [str(value) for value in manifest.get("zone_ids") or []]
@@ -186,7 +201,8 @@ def load_forecaster_bundle(path: Path | str) -> ForecasterBundle:
             "Forecaster output zone order mismatch between manifest, selected_zones, "
             "and context_snippets"
         )
-    if set(scenario_artifacts) != set(selected_ids):
+    if (set(raw_scenario_artifacts) - set(selected_ids) or
+            (not allow_unavailable_zones and set(raw_scenario_artifacts) != set(selected_ids))):
         raise ValueError(
             "Forecaster artifact Zone set does not match the no-leakage handoff."
         )
@@ -208,20 +224,17 @@ def load_forecaster_bundle(path: Path | str) -> ForecasterBundle:
             raise ValueError(f"Forecaster model provenance model ID differs for zone {zone_id}")
         if entry.get("backend", forecast_parameters["backend"]) != forecast_parameters["backend"]:
             raise ValueError(f"Forecaster model provenance backend differs for zone {zone_id}")
-    for zone_id, artifact in scenario_artifacts.items():
-        metadata = artifact.metadata()
-        if artifact.forecast_parameters.get("validation_bias", False) is not forecast_parameters["validation_bias"]:
-            raise ValueError(f"Forecaster artifact validation_bias differs from the manifest for zone {zone_id}")
-        if artifact.forecast_parameters.get("validation_days") != forecast_parameters.get("validation_days"):
-            raise ValueError(f"Forecaster artifact validation_days differs from the manifest for zone {zone_id}")
-        if metadata.get("backend") != forecast_parameters["backend"]:
-            raise ValueError(f"Forecaster artifact backend differs from the manifest for zone {zone_id}")
-        if pd.Timestamp(metadata.get("forecast_origin")) != pd.Timestamp(forecast_parameters["forecast_origin"]):
-            raise ValueError(f"Forecaster artifact origin differs from the manifest for zone {zone_id}")
-        if float(artifact.forecast_parameters.get("diurnal_blend_alpha", float("nan"))) != forecast_parameters["diurnal_blend_alpha"]:
-            raise ValueError(f"Forecaster artifact blend alpha differs from the manifest for zone {zone_id}")
-        if (model_ids or metadata.get("model_id")) and metadata.get("model_id") != model_ids.get(zone_id):
-            raise ValueError(f"Forecaster artifact model ID differs from the manifest for zone {zone_id}")
+    scenario_artifacts, zone_errors = {}, {}
+    for zone_id in selected_ids:
+        try:
+            payload = raw_scenario_artifacts.get(zone_id)
+            if not isinstance(payload, dict):
+                raise ValueError(f"Missing native forecaster artifact for zone {zone_id}")
+            scenario_artifacts[zone_id] = _validated_zone_artifact(payload, zone_id, forecast_parameters, model_ids)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ImportError, RuntimeError) as exc:
+            if not allow_unavailable_zones:
+                raise
+            zone_errors[zone_id] = f"{type(exc).__name__}: {exc}"
 
     outputs = {
         "forecaster_output_dir": output_dir,
@@ -247,6 +260,7 @@ def load_forecaster_bundle(path: Path | str) -> ForecasterBundle:
         forecast_parameters=forecast_parameters,
         outputs=outputs,
         scenario_artifacts=scenario_artifacts,
+        zone_errors=zone_errors,
     )
 
 

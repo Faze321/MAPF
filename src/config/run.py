@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -152,6 +153,8 @@ class RunConfig:
     chronos_context_hours: int = 840
     chronos_device: str = "auto"
     temperature: float = 0.2
+    zones_by_dataset: dict[str, list[str]] = field(default_factory=dict)
+    forecast_starts_by_dataset: dict[str, list[str]] = field(default_factory=dict)
 
     @property
     def output_folder(self) -> str:
@@ -227,6 +230,12 @@ class RunConfig:
             precomputed_window_data=optional_str(settings.get("precomputed_window_data")),
             max_poi_rows=optional_int(settings.get("max_poi_rows")),
             zone_ids=normalize_zone_id_list(zone_ids),
+            zones_by_dataset=normalize_dataset_overrides(
+                settings.get("zones_by_dataset"), "zones_by_dataset", _dataset_list,
+            ),
+            forecast_starts_by_dataset=normalize_dataset_overrides(
+                settings.get("forecast_starts_by_dataset"), "forecast_starts_by_dataset", _dataset_list,
+            ),
             experiment_zone_selection=normalize_zone_selection(settings.get("experiment_zone_selection")),
             forecast_starts=forecast_starts,
             forecast_start_count=positive_integer(settings.get("forecast_start_count", 1), "run.forecast_start_count"),
@@ -242,6 +251,19 @@ class RunConfig:
             chronos_repo=optional_str(settings.get("chronos_repo")) or "amazon/chronos-2",
             chronos_device="auto",
         )
+
+
+def _dataset_list(value: Any, key: str) -> list[str]:
+    """An empty override must never silently trigger automatic sampling."""
+    if not isinstance(value, list) or not value or any(
+        isinstance(item, bool) or not isinstance(item, (str, int, date)) or not str(item).strip()
+        for item in value
+    ):
+        raise ValueError(f"{key} must be a non-empty list of IDs or dates")
+    items = normalize_string_list(value)
+    if not items or len(items) != len(value):
+        raise ValueError(f"{key} requires one distinct value per list item")
+    return items
 
 
 def normalize_zone_selection(value: Any) -> str:

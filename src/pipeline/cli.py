@@ -21,6 +21,7 @@ from src.config.training import (
     TRAINING_PARAMETER_NAMES,
 )
 from src.config.values import (
+    dataset_path_key,
     normalize_float_list,
     normalize_int_list,
     normalize_string_list,
@@ -157,7 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=None,
         help=(
-            "Dataset zone/site id(s). If omitted, select from the current dataset automatically."
+            "Dataset zone/site IDs. Overrides per-dataset and global zone lists."
         ),
     )
     parser.add_argument(
@@ -261,7 +262,9 @@ def main(argv: list[str] | None = None):
             print(f"- {name}: {path}")
         return outputs
     resolved_data_dir = Path(data_dirs)
-    requested_zones = args.zones if args.zones is not None else run_config.zone_ids
+    dataset_key = dataset_path_key(resolved_data_dir)
+    pinned_zones = run_config.zones_by_dataset.get(dataset_key) if args.zones is None else None
+    requested_zones = args.zones if args.zones is not None else (pinned_zones or run_config.zone_ids)
     dataset_spec = resolve_dataset_spec(DatasetSpec(
         path=resolved_data_dir,
         adapter=args.dataset_adapter or data_config.adapter,
@@ -274,7 +277,10 @@ def main(argv: list[str] | None = None):
         static_file=data_config.static_file,
         static_mapping=data_config.static_mapping,
         unit_conversions=data_config.unit_conversions,
-        allow_zero_energy_price=not requested_zones and run_config.experiment_zone_selection == "random",
+        # Pinning a random cohort must preserve its price policy and dataset fingerprint.
+        allow_zero_energy_price=(
+            run_config.experiment_zone_selection == "random" and (not requested_zones or pinned_zones is not None)
+        ),
     ))
     if pipeline_stage == "train":
         selected_backends = normalize_forecast_model_list(args.forecast_models) or run_config.forecast_models or ["lstm", "xgboost"]
@@ -313,7 +319,9 @@ def main(argv: list[str] | None = None):
         else run_config.agent_output_dir
     )
     cli_starts = normalize_string_list(args.forecast_starts)
-    forecast_starts = cli_starts or run_config.forecast_starts or []
+    forecast_starts = (
+        cli_starts or run_config.forecast_starts_by_dataset.get(dataset_key) or run_config.forecast_starts or []
+    )
     cli_models = normalize_forecast_model_list(args.forecast_models)
     forecast_models = cli_models or run_config.forecast_models or ["timesfm"]
 

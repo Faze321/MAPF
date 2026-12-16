@@ -4,12 +4,14 @@ import argparse
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from src.config.agent import normalize_agent_mode, normalize_agent_mode_list
 from src.config.app import AppConfig
 from src.config.run import (
     BACKEND_BLEND_PARAMETER_NAMES,
     BACKEND_PARAMETER_NAMES,
+    RunConfig,
     normalize_forecast_model_list,
     normalize_pipeline_stage,
     resolve_backend_blend_alphas,
@@ -37,6 +39,10 @@ from src.pipeline.matrix import run_experiment_matrix
 from src.pipeline.stages import run_pipeline, run_training_stage
 
 
+TRAINING_FLOAT_OPTIONS = ("train_ratio", "validation_ratio")
+TRAINING_INT_OPTIONS = ("min_history_days", "min_samples", "sample_stride_hours", "seed", "lstm_workers", "xgboost_workers")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python src/main.py",
@@ -53,9 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
         elif name not in STRING_PARAMETERS:
             options["type"] = float
         parser.add_argument("--" + name.replace("_", "-"), **options)
-    for name in ("train_ratio", "validation_ratio"):
+    for name in TRAINING_FLOAT_OPTIONS:
         parser.add_argument("--training-" + name.replace("_", "-"), type=float, default=None)
-    for name in ("min_history_days", "min_samples", "sample_stride_hours", "seed", "lstm_workers", "xgboost_workers"):
+    for name in TRAINING_INT_OPTIONS:
         parser.add_argument("--training-" + name.replace("_", "-"), type=int, default=None)
     parser.add_argument("--force-train", action=argparse.BooleanOptionalAction, default=None,
                         help="Retrain offline weights; --force-cache only rebuilds data caches.")
@@ -209,242 +215,160 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None):
+def main(argv: list[str] | None = None) -> dict[str, Path]:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv)
-    config_path = Path(args.config)
-    app_config = AppConfig.from_file(config_path, required=False, load_agent=False)
-    run_config = app_config.run
-    validation_days = (run_config.validation_days if args.validation_days is None
-                       else positive_integer(args.validation_days, "--validation-days"))
-    data_config = app_config.data
-    training_config = app_config.training
-    training_policies = {name: getattr(args, "training_" + name) for name in
-                         ("train_ratio", "validation_ratio", "min_history_days", "min_samples", "sample_stride_hours",
-                          "seed", "lstm_workers", "xgboost_workers")
-                         if getattr(args, "training_" + name) is not None}
-    if training_policies:
-        training_config = replace(training_config, **training_policies)
-    training_cli_overrides = {name: getattr(args, name) for name in TRAINING_PARAMETER_NAMES
-                              if getattr(args, name) is not None}
-    pipeline_stage = normalize_pipeline_stage(
-        args.pipeline_stage if args.pipeline_stage is not None else run_config.pipeline_stage
-    )
-    experiment_name = (
-        args.experiment_name if args.experiment_name is not None else run_config.experiment_name
-    )
-    resolved_experiment_name = normalize_experiment_name(experiment_name, default="experiment")
-    output_root = Path(args.output_folder or run_config.output_folder)
-    data_dirs = args.data_dir if args.data_dir is not None else run_config.data_dir
-    if isinstance(data_dirs, list):
-        # A shared explicit artifact/cache path would defeat dataset isolation.
-        for key, configured in (
-            ("forecaster_output_dir", run_config.forecaster_output_dir),
-            ("agent_output_dir", run_config.agent_output_dir),
-            ("precomputed_window_data", run_config.precomputed_window_data),
-            ("cache_dir", data_config.cache_dir),
-        ):
-            if getattr(args, key) or configured:
-                raise ValueError(f"Keep {key} null when run.data_dir is a list; each dataset uses its own directory")
-        # Validate every folder before launching any training process.
-        for folder in data_dirs:
-            resolve_dataset_spec(DatasetSpec(Path(folder), adapter=args.dataset_adapter or data_config.adapter,
-                                            timeseries_file=args.timeseries_file or data_config.timeseries_file))
-        outputs = run_dataset_batch(
-            [Path(folder) for folder in data_dirs], argv=argv,
-            output_dir=output_root,
-            experiment_name=experiment_name,
-            max_workers=run_config.max_parallel_datasets,
-            reuse_outputs=pipeline_stage == "agent",
-        )
-        print("Generated outputs:")
-        for name, path in outputs.items():
-            print(f"- {name}: {path}")
-        return outputs
-    resolved_data_dir = Path(data_dirs)
-    dataset_key = dataset_path_key(resolved_data_dir)
-    pinned_zones = run_config.zones_by_dataset.get(dataset_key) if args.zones is None else None
-    requested_zones = args.zones if args.zones is not None else (pinned_zones or run_config.zone_ids)
-    dataset_spec = resolve_dataset_spec(DatasetSpec(
-        path=resolved_data_dir,
-        adapter=args.dataset_adapter or data_config.adapter,
-        weather_file=args.weather_file or run_config.weather_file,
-        cache_dir=Path(args.cache_dir or data_config.cache_dir)
-        if (args.cache_dir or data_config.cache_dir)
-        else None,
-        timeseries_file=args.timeseries_file or data_config.timeseries_file,
-        column_mapping=data_config.column_mapping,
-        static_file=data_config.static_file,
-        static_mapping=data_config.static_mapping,
-        unit_conversions=data_config.unit_conversions,
-        # Pinning a random cohort must preserve its price policy and dataset fingerprint.
-        allow_zero_energy_price=(
-            run_config.experiment_zone_selection == "random" and (not requested_zones or pinned_zones is not None)
-        ),
-    ))
-    if pipeline_stage == "train":
-        selected_backends = normalize_forecast_model_list(args.forecast_models) or run_config.forecast_models or ["lstm", "xgboost"]
-        selected_backends = training_config.enabled_backends(
-            selected_backends, data_dir=resolved_data_dir, cli_overrides=training_cli_overrides,
-        )
-        if not selected_backends:
-            raise ValueError("The train stage requires lstm, xgboost, timesfm_lora or chronos_lora in forecast_models")
-        outputs = run_training_stage(
-            data_dir=resolved_data_dir, dataset_spec=dataset_spec,
-            backends=selected_backends,
-            backend_parameters={name: getattr(run_config, name) for name in BACKEND_PARAMETER_NAMES},
-            training_config=training_config, training_cli_overrides=training_cli_overrides,
-            zone_ids=requested_zones,
-            experiment_zone_count=(args.experiment_zone_count if args.experiment_zone_count is not None
-                                   else run_config.zone_count_for(resolved_data_dir)),
-            experiment_zone_selection=run_config.experiment_zone_selection,
-            experiment_zone_seed=run_config.experiment_zone_seed,
-            history_days=args.history_days if args.history_days is not None else run_config.history_days,
-            horizon_days=args.horizon_days if args.horizon_days is not None else run_config.horizon_days,
-            force_train=args.force_train if args.force_train is not None else run_config.force_train,
-            force_cache=args.force_cache if args.force_cache is not None else run_config.force_cache,
-        )
-        print("Generated training outputs:")
-        for name, path in outputs.items():
-            print(f"- {name}: {path}")
-        return outputs
-    forecaster_output_dir = (
-        args.forecaster_output_dir
-        if args.forecaster_output_dir is not None
-        else run_config.forecaster_output_dir
-    )
-    agent_output_dir = (
-        args.agent_output_dir
-        if args.agent_output_dir is not None
-        else run_config.agent_output_dir
-    )
-    cli_starts = normalize_string_list(args.forecast_starts)
-    forecast_starts = (
-        cli_starts or run_config.forecast_starts_by_dataset.get(dataset_key) or run_config.forecast_starts or []
-    )
-    cli_models = normalize_forecast_model_list(args.forecast_models)
-    forecast_models = cli_models or run_config.forecast_models or ["timesfm"]
-
-    cli_seeds = normalize_int_list(args.experiment_seeds)
-    experiment_seeds = cli_seeds if cli_seeds else run_config.experiment_seeds
-
-    cli_modes = normalize_agent_mode_list(args.agent_modes)
-    if cli_modes:
-        agent_modes = cli_modes
-    elif args.agent_mode:
-        agent_modes = [normalize_agent_mode(args.agent_mode)]
+    config = AppConfig.from_file(Path(args.config), required=False, load_agent=False)
+    run = _apply_run_options(config.run, args)
+    if isinstance(run.data_dir, list):
+        outputs = _run_batch(run, config, args, argv)
     else:
-        agent_modes = run_config.agent_modes
-
-    cli_alphas = normalize_float_list(args.diurnal_blend_alphas)
-    diurnal_blend_alphas = cli_alphas if cli_alphas is not None else run_config.diurnal_blend_alphas
-    backend_blend_alphas = {
-        name: normalize_float_list(getattr(args, name)) if getattr(args, name) is not None
-        else getattr(run_config, name)
-        for name in BACKEND_BLEND_PARAMETER_NAMES
-    }
-    effective_blend_alphas = {
-        backend: resolve_backend_blend_alphas(backend, diurnal_blend_alphas, backend_blend_alphas)
-        for backend in forecast_models
-    }
-    run_matrix = pipeline_stage != "agent" or not forecaster_output_dir
-    run_matrix = run_matrix and (
-        len(forecast_starts) > 1
-        or len(forecast_models) > 1
-        or bool(experiment_seeds and len(experiment_seeds) > 1)
-        or bool(agent_modes and len(agent_modes) > 1)
-        or any(len(values) > 1 for values in effective_blend_alphas.values())
-        or bool(experiment_name)
-        or run_config.experiment_zone_selection == "random"
-        or bool(run_config.experiment_zone_counts)
-        or args.experiment_zone_count is not None
-        or (not forecast_starts and run_config.forecast_start_count > 1)
-    )
-
-    if args.agent_mode:
-        agent_mode = normalize_agent_mode(args.agent_mode)
-    elif agent_modes and len(agent_modes) == 1:
-        agent_mode = agent_modes[0]
-    else:
-        agent_mode = run_config.agent_mode
-
-    common_kwargs = {
-        "data_dir": resolved_data_dir,
-        "dataset_spec": dataset_spec,
-        "cache_dir": dataset_spec.resolved_cache_dir,
-        "output_dir": scoped_output(output_root / resolved_experiment_name, dataset_spec.adapter,
-                                    resolved_data_dir),
-        "config_path": config_path,
-        "model": args.model,
-        "weather_file": args.weather_file or run_config.weather_file,
-        "dry_run": args.dry_run if args.dry_run is not None else run_config.dry_run,
-        "force_cache": args.force_cache if args.force_cache is not None else run_config.force_cache,
-        "pipeline_stage": pipeline_stage,
-        "training_config": training_config,
-        "training_cli_overrides": training_cli_overrides,
-        "force_train": args.force_train if args.force_train is not None else run_config.force_train,
-        "forecaster_output_dir": forecaster_output_dir,
-        "agent_output_dir": agent_output_dir,
-        "precomputed_window_data": (
-            args.precomputed_window_data
-            if args.precomputed_window_data is not None
-            else run_config.precomputed_window_data
-        ),
-        "max_poi_rows": args.max_poi_rows if args.max_poi_rows is not None else run_config.max_poi_rows,
-        "horizon_days": args.horizon_days if args.horizon_days is not None else run_config.horizon_days,
-        "history_days": args.history_days if args.history_days is not None else run_config.history_days,
-        "validation_days": validation_days,
-        "validation_bias": (args.validation_bias if args.validation_bias is not None
-                            else run_config.validation_bias_for(resolved_data_dir)),
-        "zone_ids": requested_zones,
-        "experiment_zone_count": (
-            args.experiment_zone_count
-            if args.experiment_zone_count is not None
-            else run_config.zone_count_for(resolved_data_dir)
-        ),
-        "agent_mode": agent_mode,
-        **{name: getattr(run_config, name) for name in BACKEND_PARAMETER_NAMES},
-        "temperature": args.temperature if args.temperature is not None else run_config.temperature,
-    }
-    with output_lock(Path(agent_output_dir) if agent_output_dir else common_kwargs["output_dir"]):
-        if run_matrix:
-            if not forecast_starts:
-                if run_config.forecast_start_count == 1:
-                    forecast_starts = [default_forecast_start(dataset_spec, common_kwargs["horizon_days"])]
-                else:
-                    dataset = load_canonical_dataset(dataset_spec, force_cache=common_kwargs["force_cache"])
-                    forecast_starts = evenly_spaced_forecast_starts(
-                        dataset.timeseries, count=run_config.forecast_start_count,
-                        history_days=common_kwargs["history_days"],
-                        validation_bias=common_kwargs["validation_bias"],
-                        validation_days=validation_days,
-                        horizon_days=common_kwargs["horizon_days"], zone_ids=common_kwargs["zone_ids"],
-                    )
-                    del dataset
-            outputs = run_experiment_matrix(
-                experiment_name=resolved_experiment_name,
-                max_dataset_errors=run_config.max_dataset_errors,
-                experiment_zone_selection=run_config.experiment_zone_selection,
-                experiment_zone_seed=run_config.experiment_zone_seed,
-                forecast_starts=forecast_starts,
-                forecast_models=forecast_models,
-                experiment_seeds=experiment_seeds,
-                agent_modes=agent_modes,
-                diurnal_blend_alphas=diurnal_blend_alphas,
-                **backend_blend_alphas,
-                **common_kwargs,
-            )
-        else:
-            outputs = run_pipeline(
-                forecast_origin=forecast_starts[0] if forecast_starts else None,
-                backend=forecast_models[0],
-                diurnal_blend_alpha=effective_blend_alphas[forecast_models[0]][0],
-                **common_kwargs,
-            )
-    print("Generated outputs:")
+        outputs = _run_dataset(run, config, args)
+    training_only = run.pipeline_stage == "train" and not isinstance(run.data_dir, list)
+    print("Generated training outputs:" if training_only else "Generated outputs:")
     for name, path in outputs.items():
         print(f"- {name}: {path}")
     return outputs
+
+
+def _apply_run_options(run: RunConfig, args: argparse.Namespace) -> RunConfig:
+    fields = (
+        "data_dir", "experiment_name", "dry_run", "force_train", "force_cache", "max_poi_rows",
+        "history_days", "horizon_days", "temperature", "forecaster_output_dir", "agent_output_dir",
+        "precomputed_window_data",
+    )
+    overrides = {name: getattr(args, name) for name in fields if getattr(args, name) is not None}
+    if args.validation_days is not None:
+        overrides["validation_days"] = positive_integer(args.validation_days, "--validation-days")
+    stage = args.pipeline_stage if args.pipeline_stage is not None else run.pipeline_stage
+    return replace(
+        run, **overrides, output_dir=args.output_folder or run.output_folder,
+        pipeline_stage=normalize_pipeline_stage(stage), weather_file=args.weather_file or run.weather_file,
+    )
+
+
+def _run_batch(run: RunConfig, config: AppConfig, args: argparse.Namespace, argv: list[str]) -> dict[str, Path]:
+    # Validate isolation and all adapters before starting the first child.
+    for key in ("forecaster_output_dir", "agent_output_dir", "precomputed_window_data", "cache_dir"):
+        configured = config.data.cache_dir if key == "cache_dir" else getattr(config.run, key)
+        if getattr(args, key) or configured:
+            raise ValueError(f"Keep {key} null when run.data_dir is a list; each dataset uses its own directory")
+    folders = [Path(folder) for folder in run.data_dir]
+    for folder in folders:
+        resolve_dataset_spec(DatasetSpec(
+            folder, adapter=args.dataset_adapter or config.data.adapter,
+            timeseries_file=args.timeseries_file or config.data.timeseries_file,
+        ))
+    return run_dataset_batch(
+        folders, argv=argv, output_dir=Path(run.output_folder), experiment_name=run.experiment_name,
+        max_workers=run.max_parallel_datasets, reuse_outputs=run.pipeline_stage == "agent",
+    )
+
+
+def _run_dataset(run: RunConfig, config: AppConfig, args: argparse.Namespace) -> dict[str, Path]:
+    data_dir = Path(run.data_dir)
+    key = dataset_path_key(data_dir)
+    data = config.data
+    pinned = run.zones_by_dataset.get(key) if args.zones is None else None
+    zones = args.zones if args.zones is not None else (pinned or run.zone_ids)
+    cache_dir = args.cache_dir or data.cache_dir
+    spec = resolve_dataset_spec(DatasetSpec(
+        path=data_dir, adapter=args.dataset_adapter or data.adapter, weather_file=run.weather_file,
+        cache_dir=Path(cache_dir) if cache_dir else None, timeseries_file=args.timeseries_file or data.timeseries_file,
+        column_mapping=data.column_mapping, static_file=data.static_file, static_mapping=data.static_mapping,
+        unit_conversions=data.unit_conversions,
+        # A pinned random cohort must retain the fingerprint of its original dataset.
+        allow_zero_energy_price=run.experiment_zone_selection == "random" and (not zones or pinned is not None),
+    ))
+    policies = {
+        name: getattr(args, f"training_{name}") for name in (*TRAINING_FLOAT_OPTIONS, *TRAINING_INT_OPTIONS)
+        if getattr(args, f"training_{name}") is not None
+    }
+    training = replace(config.training, **policies) if policies else config.training
+    overrides = {name: getattr(args, name) for name in TRAINING_PARAMETER_NAMES if getattr(args, name) is not None}
+    models = normalize_forecast_model_list(args.forecast_models) or run.forecast_models
+    backend_parameters = {name: getattr(run, name) for name in BACKEND_PARAMETER_NAMES}
+    common = {
+        "data_dir": data_dir, "dataset_spec": spec, "training_config": training,
+        "training_cli_overrides": overrides, "zone_ids": zones,
+        "experiment_zone_count": (args.experiment_zone_count if args.experiment_zone_count is not None
+                                  else run.zone_count_for(data_dir)),
+        "history_days": run.history_days, "horizon_days": run.horizon_days,
+        "force_train": run.force_train, "force_cache": run.force_cache,
+    }
+    if run.pipeline_stage == "train":
+        backends = training.enabled_backends(
+            models or ["lstm", "xgboost"], data_dir=data_dir, cli_overrides=overrides,
+        )
+        if not backends:
+            raise ValueError("The train stage requires lstm, xgboost, timesfm_lora or chronos_lora in forecast_models")
+        return run_training_stage(
+            **common, backends=backends, backend_parameters=backend_parameters,
+            experiment_zone_selection=run.experiment_zone_selection, experiment_zone_seed=run.experiment_zone_seed,
+        )
+
+    starts = normalize_string_list(args.forecast_starts) or run.forecast_starts_by_dataset.get(key) or run.forecast_starts
+    bias = args.validation_bias if args.validation_bias is not None else run.validation_bias_for(data_dir)
+    experiment = normalize_experiment_name(run.experiment_name, default="experiment")
+    output_dir = scoped_output(Path(run.output_folder) / experiment, spec.adapter, data_dir)
+    common.update(
+        **backend_parameters, cache_dir=spec.resolved_cache_dir, output_dir=output_dir,
+        config_path=Path(args.config), model=args.model, weather_file=run.weather_file, dry_run=run.dry_run,
+        pipeline_stage=run.pipeline_stage, forecaster_output_dir=run.forecaster_output_dir,
+        agent_output_dir=run.agent_output_dir, precomputed_window_data=run.precomputed_window_data,
+        max_poi_rows=run.max_poi_rows, validation_days=run.validation_days, validation_bias=bias,
+        temperature=run.temperature,
+    )
+    with output_lock(Path(run.agent_output_dir) if run.agent_output_dir else output_dir):
+        return _run_forecasts(run, args, starts or [], models or ["timesfm"], experiment, common)
+
+
+def _run_forecasts(
+    run: RunConfig, args: argparse.Namespace, starts: list[str], models: list[str],
+    experiment: str, common: dict[str, Any],
+) -> dict[str, Path]:
+    seeds = normalize_int_list(args.experiment_seeds) or run.experiment_seeds
+    mode = normalize_agent_mode(args.agent_mode) if args.agent_mode else None
+    modes = normalize_agent_mode_list(args.agent_modes) or ([mode] if mode else run.agent_modes)
+    common["agent_mode"] = mode or (modes[0] if modes and len(modes) == 1 else run.agent_mode)
+    alphas = normalize_float_list(args.diurnal_blend_alphas)
+    if alphas is None:
+        alphas = run.diurnal_blend_alphas
+    overrides = {
+        name: normalize_float_list(getattr(args, name)) if getattr(args, name) is not None else getattr(run, name)
+        for name in BACKEND_BLEND_PARAMETER_NAMES
+    }
+    first_blends = resolve_backend_blend_alphas(models[0], alphas, overrides)
+    explicit_bundle = run.pipeline_stage == "agent" and run.forecaster_output_dir
+    use_matrix = not explicit_bundle and (
+        len(starts) > 1 or len(models) > 1 or len(seeds or []) > 1 or len(modes or []) > 1
+        or len(first_blends) > 1 or bool(run.experiment_name)
+        or run.experiment_zone_selection == "random" or bool(run.experiment_zone_counts)
+        or args.experiment_zone_count is not None or (not starts and run.forecast_start_count > 1)
+    )
+    if not use_matrix:
+        return run_pipeline(
+            **common, forecast_origin=starts[0] if starts else None,
+            backend=models[0], diurnal_blend_alpha=first_blends[0],
+        )
+    return run_experiment_matrix(
+        **common, **overrides, experiment_name=experiment, max_dataset_errors=run.max_dataset_errors,
+        experiment_zone_selection=run.experiment_zone_selection, experiment_zone_seed=run.experiment_zone_seed,
+        forecast_starts=starts or _automatic_starts(run, common), forecast_models=models,
+        experiment_seeds=seeds, agent_modes=modes, diurnal_blend_alphas=alphas,
+    )
+
+
+def _automatic_starts(run: RunConfig, common: dict[str, Any]) -> list[str]:
+    spec = common["dataset_spec"]
+    if run.forecast_start_count == 1:
+        return [default_forecast_start(spec, run.horizon_days)]
+    dataset = load_canonical_dataset(spec, force_cache=run.force_cache)
+    return evenly_spaced_forecast_starts(
+        dataset.timeseries, count=run.forecast_start_count, history_days=run.history_days,
+        validation_bias=common["validation_bias"], validation_days=run.validation_days,
+        horizon_days=run.horizon_days, zone_ids=common["zone_ids"],
+    )
 
 
 def cli(argv: list[str] | None = None) -> int:

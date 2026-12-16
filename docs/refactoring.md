@@ -1,4 +1,30 @@
-# Forecaster 训练、预测与回归验证
+# MAPF 运行流程与回归验证
+
+## 从入口追踪一次实验
+
+1. `src/main.py` 进入 `src/pipeline/cli.py`。先加载 run、data、training，不读取未使用的 Agent 密钥。
+   多数据集由 `batch.py` 启动子进程，每个子进程按本数据集解析覆盖项。
+   区域优先级为 `--zones` > `zones_by_dataset` > `zones` > 自动选区；
+   日期为 `--forecast-starts` > `forecast_starts_by_dataset` > `forecast_starts` > 自动选点。
+   指定区域后不会再按数量抽样。随机选区时，固定在 `zones_by_dataset` 中的区域保留随机抽样时的电价读取策略。
+2. `src/pipeline/matrix.py` 为整个数据集准备一次选区和权重。自动随机选区在
+   `src/data/eligibility.py` 检查历史，零能源价占比 **超过** 5% 或零负荷占比 **超过** 20% 即排除。
+   实验按日期、后端、实验种子、Agent 模式、该后端的 blend 顺序展开。
+   每次尝试后写入 `experiment_runs.csv`。失败计入本数据集的 `max_dataset_errors`，
+   未达上限继续下一组合；达到上限停止本数据集。成功组合由 `src/results/experiment.py` 汇总。
+3. `src/pipeline/stages.py` 处理单次运行。`train` 只准备权重；
+   `forecaster` 和 `full` 按预测起点准备画像、三小时阈值和输入，由 `context.py` 生成预测与上下文。
+   `src/results/forecast.py` 将同一份重预测状态写出并返回 `ForecasterBundle`。
+   `full` 直接使用该对象；`agent` 由 `src/results/manifest.py` 从磁盘恢复，校验数据源、模型和校准设置，不重新训练。
+4. `src/pipeline/agent_stage.py` 按区域区分完整窗口缓存与需要报价的区域。
+   只有后者进入控制循环；非 dry-run 的实时调用才创建客户端。结果按原上下文顺序合并。
+   分阶段运行多种 Agent 模式时，优先读取各模式自己的预测目录，否则复用同一起点、种子、后端和 blend 的共享预测。
+5. `src/control/loop.py` 的 `_ZoneControl` 分别保存各区域的已接受方案、待评报价和所有尝试。
+   从 R0 原价出发最多报价三轮。五档分界为 10%、35%、80%、90%，仅 [35%, 80%) 为 Medium。
+   整段方案按 Medium 窗口数、带外 kWh 缺口和调价幅度依次比较；完全相同保留已接受方案。
+   被拒绝的报价保留在轨迹与用量中，但不会成为下一轮调价的起点。
+
+## 训练与预测
 
 只为实验选中的区域训练独立 LSTM/XGBoost 和 TimesFM/Chronos LoRA，权重保存在各数据集缓存的
 `weight/<backend>/`。先检查训练资格，再执行显式选区或自动抽样；
@@ -55,7 +81,7 @@ worker 数必须为正整数，没有跨数据集的全局训练上限。相同�
 开启校正时，缺失验证小时或非法负荷会报错。关闭时直接使用日内混合结果。
 调价重预测复用模型和 bias，不重新训练或校准。
 
-配置只使用 `forecast_starts`、`forecast_models` 和复数 alpha 键；单次 Python 接口及
+配置使用 `forecast_starts` 或 `forecast_starts_by_dataset`、`forecast_models` 和复数 alpha 键；单次 Python 接口及
 产物使用 `forecast_origin`、`backend`。模型独立 alpha 覆盖全局列表，实验按有效列表展开。
 LoRA 的独立列表为 `timesfm_lora_diurnal_blend_alphas` 和
 `chronos_lora_diurnal_blend_alphas`，不继承原版模型的独立设置；`null` 继承全局。

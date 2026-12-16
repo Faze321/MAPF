@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import traceback
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +46,17 @@ class PipelineStageError(RuntimeError):
         super().__init__(
             f"{stage}{location}{agent_text}: {type(original).__name__}: {original}"
         )
+
+
+@contextmanager
+def stage_errors(stage: str) -> Iterator[None]:
+    """Keep a more specific forecast or agent error when a stage wraps it."""
+    try:
+        yield
+    except (PipelineStageError, AgentStageError):
+        raise
+    except Exception as exc:
+        raise PipelineStageError(stage=stage, original=exc) from exc
 
 
 def experiment_error_record(

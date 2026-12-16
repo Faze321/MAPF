@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from dataclasses import dataclass, field
 from typing import Any
 
 import pandas as pd
@@ -13,6 +14,7 @@ from src.agents.usage import (
     cumulative_global_agent_usage,
     token_total_summary,
 )
+from src.config.agent import agent_chain_mode
 from src.control.feedback import build_retry_context, merge_failed_window_revision
 from src.control.policy import STRESS_LEVELS
 from src.control.pricing import (
@@ -61,6 +63,87 @@ def original_schedule(report, context):
     return assess_control_report(base, attempt=0)
 
 
+Report = dict[str, Any]
+WindowKeys = set[tuple[str, str]]
+RetryJob = tuple[dict[str, Any], Report, WindowKeys]
+
+
+@dataclass
+class _ZoneControl:
+    """The accepted schedule is the parent; the last trial may have been rejected."""
+
+    context: dict[str, Any]
+    best: Report
+    candidate: Report
+    usage: list[dict[str, Any]]
+    phase: str = "initial"
+    revised_keys: WindowKeys = field(default_factory=set)
+    trace: list[dict[str, Any]] = field(default_factory=list)
+
+    @classmethod
+    def start(cls, context: dict[str, Any], report: Report, reference: Any) -> _ZoneControl:
+        baseline = attach_price_change_diagnostics(original_schedule(report, context), reference)
+        initial = copy.deepcopy(report)
+        calls = initial.get("agent_call_usage")
+        return cls(context, baseline, initial, calls if isinstance(calls, list) else [])
+
+    def assess(self, conditioned: Report, attempt: int) -> dict[str, Any]:
+        report = assess_control_report(conditioned, attempt=attempt)
+        parent_attempt = self.best["selected_attempt"]
+        parent_windows = self.best["price_change_windows_3h"]
+        for window, old in zip(report["price_change_windows_3h"], parent_windows, strict=True):
+            delta = (optional_number(window.get("suggested_price_shift_pct")) or 0) - old["suggested_price_shift_pct"]
+            stress = old["price_conditioned_load_stress_level"]
+            window["direction_deviation"] = (
+                delta >= 0 if stress in STRESS_LEVELS[:2] else
+                delta <= 0 if stress in STRESS_LEVELS[3:] else delta != 0
+            )
+        snapshot = control_attempt_snapshot(
+            report, attempt,
+            previous_snapshot=self.trace[parent_attempt - 1] if parent_attempt else {"windows": parent_windows},
+            revised_keys=self.revised_keys, agent_call_usage=self.usage, proposal_phase=self.phase,
+            triggered_by_attempt=attempt - 1 if attempt > 1 else None,
+        )
+        score = schedule_score(report["price_change_windows_3h"])
+        prior_score = schedule_score(parent_windows)
+        reason = None
+        if score is None:
+            reason = "incomplete_or_invalid"
+        elif prior_score is not None and score >= prior_score:
+            reason = "no_improvement_over_accepted"
+        else:
+            self.best = dict(report, selected_attempt=attempt)
+        snapshot.update(
+            parent_attempt=parent_attempt, accepted=reason is None,
+            selected_attempt=self.best["selected_attempt"], rejection_reason=reason,
+        )
+        self.trace.append(snapshot)
+        return snapshot["agent_usage"]
+
+    def retry_job(self) -> RetryJob:
+        failed = {
+            window_key(window) for window in self.best.get("price_change_windows_3h") or []
+            if not window.get("control_success")
+        }
+        context = build_retry_context(
+            self.context, self.best, last_trial=self.trace[-1],
+            previous_trial=self.trace[-2] if len(self.trace) > 1 else None, replace_forecast=True,
+        )
+        return context, self.best, failed
+
+    def next_proposal(self, revision: tuple[Report, WindowKeys] | None, agent_mode: str) -> None:
+        if revision is None:
+            # Frozen prices still take part in the next reforecast, without another call.
+            self.candidate, self.usage, self.revised_keys, self.phase = self.best, [], set(), "frozen"
+            return
+        report, keys = revision
+        self.candidate = merge_failed_window_revision(self.best, report, keys)
+        calls = report.get("agent_call_usage")
+        self.usage = calls if isinstance(calls, list) else []
+        self.revised_keys = keys
+        self.phase = retry_proposal_phase(agent_mode)
+
+
 async def run_control_loop(
     *,
     reports: list[dict[str, Any]],
@@ -77,235 +160,99 @@ async def run_control_loop(
 ) -> list[dict[str, Any]]:
     """Run at most three forecast-validated price proposals."""
 
-    current = [copy.deepcopy(report) for report in reports]
-    contexts_by_zone = {str(context.get("zone_id")): context for context in contexts}
-    traces: dict[str, list[dict[str, Any]]] = {
-        str(report.get("zone_id")): [] for report in current
+    contexts_by_zone = {str(context["zone_id"]): context for context in contexts}
+    zones = {
+        str(report["zone_id"]): _ZoneControl.start(contexts_by_zone[str(report["zone_id"])], report, price_change_reference)
+        for report in reports
     }
-    pending_usage_by_zone: dict[str, list[dict[str, Any]]] = {
-        str(report.get("zone_id")): copy.deepcopy(
-            report.get("agent_call_usage")
-            if isinstance(report.get("agent_call_usage"), list)
-            else []
-        )
-        for report in current
-    }
-    pending_revised_keys_by_zone: dict[str, set[tuple[str, str]]] = {
-        str(report.get("zone_id")): set() for report in current
-    }
-    pending_phase_by_zone: dict[str, str] = {
-        str(report.get("zone_id")): "initial" for report in current
-    }
-    agent_round_usage: list[dict[str, Any]] = []
-
-    best = {}
-    for report in current:
-        zone = str(report["zone_id"])
-        baseline = original_schedule(report, contexts_by_zone[zone])
-        best[zone] = attach_price_change_diagnostics(baseline, price_change_reference)
+    agent_round_usage = []
     for attempt in range(1, MAX_CONTROL_ATTEMPTS + 1):
-        current = [
-            attach_price_change_diagnostics(report, price_change_reference)
-            for report in current
-        ]
         conditioned = apply_price_conditioned_baseline_forecasts(
-            reports=current,
-            contexts=[contexts_by_zone[str(report.get("zone_id"))] for report in current],
-            pipeline_data=pipeline_data,
-            zone_load_thresholds=zone_load_thresholds,
-            scenario_artifacts=scenario_artifacts,
-            **forecast_runtime_parameters(forecast_parameters),
+            reports=[attach_price_change_diagnostics(state.candidate, price_change_reference) for state in zones.values()],
+            contexts=[state.context for state in zones.values()],
+            pipeline_data=pipeline_data, zone_load_thresholds=zone_load_thresholds,
+            scenario_artifacts=scenario_artifacts, **forecast_runtime_parameters(forecast_parameters),
         )
-        conditioned_by_zone = {
-            str(report.get("zone_id")): report for report in conditioned
-        }
-        current = [
-            assess_control_report(
-                conditioned_by_zone[str(report.get("zone_id"))],
-                attempt=attempt,
-            )
-            for report in current
-        ]
-
-        zone_usage_for_round: list[dict[str, Any]] = []
-        for report in current:
-            zone_id = str(report.get("zone_id"))
-            parent = best[zone_id]
-            parent_attempt = parent["selected_attempt"]
-            parent_windows = parent["price_change_windows_3h"]
-            for w, old in zip(report["price_change_windows_3h"], parent_windows, strict=True):
-                delta = (optional_number(w.get("suggested_price_shift_pct")) or 0) - old["suggested_price_shift_pct"]
-                stress = old["price_conditioned_load_stress_level"]
-                w["direction_deviation"] = (
-                    delta >= 0 if stress in STRESS_LEVELS[:2] else
-                    delta <= 0 if stress in STRESS_LEVELS[3:] else delta != 0
-                )
-            previous_snapshot = (traces[zone_id][parent_attempt - 1] if parent_attempt
-                                 else {"windows": parent_windows})
-            snapshot = control_attempt_snapshot(
-                report,
-                attempt,
-                previous_snapshot=previous_snapshot,
-                revised_keys=pending_revised_keys_by_zone.get(zone_id, set()),
-                agent_call_usage=pending_usage_by_zone.get(zone_id, []),
-                proposal_phase=pending_phase_by_zone.get(zone_id, "frozen"),
-                triggered_by_attempt=attempt - 1 if attempt > 1 else None,
-            )
-            score = schedule_score(report["price_change_windows_3h"])
-            prior_score = schedule_score(parent_windows)
-            accept = score is not None and (prior_score is None or score < prior_score)
-            snapshot.update(parent_attempt=parent_attempt, accepted=accept,
-                            selected_attempt=attempt if accept else parent_attempt,
-                            rejection_reason=None if accept else "incomplete_or_invalid" if score is None
-                            else "no_improvement_over_accepted")
-            if accept:
-                best[zone_id] = dict(report, selected_attempt=attempt)
-            traces[zone_id].append(snapshot)
-            zone_usage_for_round.append(
-                {
-                    "zone_id": zone_id,
-                    **snapshot["agent_usage"],
-                }
-            )
-
-        agent_round_usage.append(
-            build_global_agent_round_usage(
-                attempt=attempt,
-                zone_usage=zone_usage_for_round,
-                proposal_phase=(
-                    "initial" if attempt == 1 else retry_proposal_phase(agent_mode)
-                ),
-                triggered_by_attempt=attempt - 1 if attempt > 1 else None,
-            )
-        )
-
-        current = [best[str(r["zone_id"])] for r in current]
-        if all(report.get("control_status") == "success" for report in current):
+        by_zone = {str(report["zone_id"]): report for report in conditioned}
+        usage = []
+        for zone, state in zones.items():
+            calls = state.assess(by_zone[zone], attempt)
+            usage.append({"zone_id": zone, **calls})
+        agent_round_usage.append(build_global_agent_round_usage(
+            attempt=attempt, zone_usage=usage,
+            proposal_phase="initial" if attempt == 1 else retry_proposal_phase(agent_mode),
+            triggered_by_attempt=attempt - 1 if attempt > 1 else None,
+        ))
+        if attempt == MAX_CONTROL_ATTEMPTS:
             break
-        if attempt >= MAX_CONTROL_ATTEMPTS:
+        jobs = [state.retry_job() for state in zones.values() if state.best.get("control_status") != "success"]
+        if not jobs:
             break
-
-        retry_jobs: list[tuple[dict[str, Any], dict[str, Any], set[tuple[str, str]]]] = []
-        for report in current:
-            if report.get("control_status") == "success":
-                continue
-            zone_id = str(report.get("zone_id"))
-            failed_keys = {
-                window_key(window)
-                for window in report.get("price_change_windows_3h") or []
-                if not window.get("control_success")
-            }
-            retry_context = build_retry_context(
-                contexts_by_zone[zone_id],
-                report,
-                last_trial=traces[zone_id][-1],
-                previous_trial=traces[zone_id][-2] if attempt > 1 else None,
-                replace_forecast=True,
-            )
-            retry_jobs.append((retry_context, report, failed_keys))
-
         revisions = await revise_control_reports(
-            retry_jobs,
-            client=client,
-            temperature=temperature,
-            heuristic_source=heuristic_source,
-            agent_mode=agent_mode,
+            jobs, client=client, temperature=temperature, heuristic_source=heuristic_source, agent_mode=agent_mode,
         )
-        revisions_by_zone = {
-            str(report.get("zone_id")): (report, failed_keys)
-            for report, failed_keys in revisions
-        }
-        next_reports: list[dict[str, Any]] = []
-        next_usage_by_zone: dict[str, list[dict[str, Any]]] = {}
-        next_revised_keys_by_zone: dict[str, set[tuple[str, str]]] = {}
-        next_phase_by_zone: dict[str, str] = {}
-        for report in current:
-            zone_id = str(report.get("zone_id"))
-            if zone_id not in revisions_by_zone:
-                next_reports.append(report)
-                next_usage_by_zone[zone_id] = []
-                next_revised_keys_by_zone[zone_id] = set()
-                next_phase_by_zone[zone_id] = "frozen"
-                continue
-            revision, failed_keys = revisions_by_zone[zone_id]
-            next_reports.append(
-                merge_failed_window_revision(report, revision, failed_keys)
-            )
-            revision_usage = revision.get("agent_call_usage")
-            next_usage_by_zone[zone_id] = copy.deepcopy(
-                revision_usage if isinstance(revision_usage, list) else []
-            )
-            next_revised_keys_by_zone[zone_id] = set(failed_keys)
-            next_phase_by_zone[zone_id] = retry_proposal_phase(agent_mode)
-        current = next_reports
-        pending_usage_by_zone = next_usage_by_zone
-        pending_revised_keys_by_zone = next_revised_keys_by_zone
-        pending_phase_by_zone = next_phase_by_zone
+        revised = {str(report["zone_id"]): (report, keys) for report, keys in revisions}
+        for zone, state in zones.items():
+            state.next_proposal(revised.get(zone), agent_mode)
 
-    global_cumulative_usage = cumulative_global_agent_usage(agent_round_usage)
-    finalized: list[dict[str, Any]] = []
-    for report in current:
-        zone_id = str(report.get("zone_id"))
-        updated = dict(report)
-        updated.pop("_conditioned_hourly", None)
-        updated["control_attempt_trace"] = traces[zone_id]
-        updated["attempts_used"] = len(traces[zone_id])
-        final_windows = updated.get("price_change_windows_3h") or []
-        selected_loads = [optional_number(w.get("price_conditioned_baseline_load_kwh")) for w in final_windows]
-        updated["selected_forecast_total_kwh"] = (
-            sum(selected_loads) if selected_loads and all(v is not None for v in selected_loads) else None
-        )
-        updated["selected_grid_stress"] = max_stress_level([
-            w.get("price_conditioned_load_stress_level") for w in final_windows
-        ]) if updated["selected_forecast_total_kwh"] is not None else None
-        updated["control_status"] = (
-            "success"
-            if final_windows
-            and all(
-                window.get("control_success")
-                for window in final_windows
-            )
-            else "fail"
-        )
-        cumulative_usage, cumulative_calls = cumulative_zone_agent_usage(
-            traces[zone_id]
-        )
-        updated["agent_cumulative_usage"] = cumulative_usage
-        updated["agent_call_usage"] = cumulative_calls
-        updated["agent_invoked"] = cumulative_usage["agent_invoked"]
-        updated["agent_call_count"] = cumulative_usage["agent_call_count"]
-        updated["agent_prompt_tokens"] = cumulative_usage["prompt_tokens"]
-        updated["agent_completion_tokens"] = cumulative_usage[
-            "completion_tokens"
-        ]
-        updated["agent_total_tokens"] = cumulative_usage["total_tokens"]
-        updated["agent_token_usage_complete"] = cumulative_usage[
-            "token_usage_complete"
-        ]
-        updated.update({f"agent_{key}": value for key, value in cache_usage_fields(cumulative_usage).items()})
-        updated["agent_token_totals"] = token_total_summary(cumulative_usage)
-        updated[CONTROL_AGENT_USAGE_KEY] = {
-            "agent_round_usage": agent_round_usage,
-            "agent_cumulative_usage": global_cumulative_usage,
-            "agent_token_totals": token_total_summary(global_cumulative_usage),
-        }
-        finalized.append(updated)
-    return finalized
+    totals = cumulative_global_agent_usage(agent_round_usage)
+    return [_finalize(state.best, state.trace, agent_round_usage, totals) for state in zones.values()]
+
+
+def _finalize(
+    report: Report, trace: list[dict[str, Any]], agent_round_usage: list[dict[str, Any]],
+    global_cumulative_usage: dict[str, Any],
+) -> Report:
+    updated = dict(report)
+    updated.pop("_conditioned_hourly", None)
+    updated["control_attempt_trace"] = trace
+    updated["attempts_used"] = len(trace)
+    final_windows = updated.get("price_change_windows_3h") or []
+    selected_loads = [optional_number(w.get("price_conditioned_baseline_load_kwh")) for w in final_windows]
+    updated["selected_forecast_total_kwh"] = (
+        sum(selected_loads) if selected_loads and all(v is not None for v in selected_loads) else None
+    )
+    updated["selected_grid_stress"] = max_stress_level([
+        w.get("price_conditioned_load_stress_level") for w in final_windows
+    ]) if updated["selected_forecast_total_kwh"] is not None else None
+    success = final_windows and all(window.get("control_success") for window in final_windows)
+    updated["control_status"] = "success" if success else "fail"
+    cumulative_usage, cumulative_calls = cumulative_zone_agent_usage(trace)
+    updated["agent_cumulative_usage"] = cumulative_usage
+    updated["agent_call_usage"] = cumulative_calls
+    updated["agent_invoked"] = cumulative_usage["agent_invoked"]
+    updated["agent_call_count"] = cumulative_usage["agent_call_count"]
+    updated["agent_prompt_tokens"] = cumulative_usage["prompt_tokens"]
+    updated["agent_completion_tokens"] = cumulative_usage[
+        "completion_tokens"
+    ]
+    updated["agent_total_tokens"] = cumulative_usage["total_tokens"]
+    updated["agent_token_usage_complete"] = cumulative_usage[
+        "token_usage_complete"
+    ]
+    updated.update({f"agent_{key}": value for key, value in cache_usage_fields(cumulative_usage).items()})
+    updated["agent_token_totals"] = token_total_summary(cumulative_usage)
+    updated[CONTROL_AGENT_USAGE_KEY] = {
+        "agent_round_usage": agent_round_usage,
+        "agent_cumulative_usage": global_cumulative_usage,
+        "agent_token_totals": token_total_summary(global_cumulative_usage),
+    }
+    return updated
 
 
 async def revise_control_reports(
-    jobs: list[tuple[dict[str, Any], dict[str, Any], set[tuple[str, str]]]],
+    jobs: list[RetryJob],
     *,
     client: Any,
     temperature: float,
     heuristic_source: str,
     agent_mode: str,
-) -> list[tuple[dict[str, Any], set[tuple[str, str]]]]:
+) -> list[tuple[Report, WindowKeys]]:
     async def revise(
         context: dict[str, Any],
         previous: dict[str, Any],
-        failed_keys: set[tuple[str, str]],
-    ) -> tuple[dict[str, Any], set[tuple[str, str]]]:
+        failed_keys: WindowKeys,
+    ) -> tuple[Report, WindowKeys]:
         if agent_mode in {
             "multi_agent_full_retry",
             "multi_agent_discussion_3rounds",
@@ -316,13 +263,7 @@ async def revise_control_reports(
                 client=client,
                 temperature=temperature,
                 heuristic_source=heuristic_source,
-                chain_mode=(
-                    "single_agent"
-                    if agent_mode == "single_agent_full_retry"
-                    else "multi_agent_discussion"
-                    if agent_mode == "multi_agent_discussion_3rounds"
-                    else "multi_agent"
-                ),
+                chain_mode=agent_chain_mode(agent_mode),
             )
         else:
             revision = await retry_zone_prices(

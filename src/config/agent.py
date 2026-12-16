@@ -358,5 +358,11 @@ def agent_config_profile(agent_mode: str | None) -> str:
     return "single_agent" if normalized.startswith("single_agent_") else "multi_agent"
 
 
+def agent_chain_mode(agent_mode: str) -> str:
+    if agent_mode == "multi_agent_discussion_3rounds":
+        return "multi_agent_discussion"
+    return agent_config_profile(agent_mode)
+
+
 def normalize_agent_mode_list(value: Any) -> list[str] | None:
     return normalize_typed_list(value, normalize_agent_mode)

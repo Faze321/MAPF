@@ -9,6 +9,7 @@ import pandas as pd
 from src.forecast.artifact import NATIVE_ARTIFACT_SCHEMA_VERSION, NativeForecasterArtifact
 from src.paths import safe_filename
 from src.results.formatting import markdown_table
+from src.results.manifest import ForecasterBundle
 from src.results.schema import MODEL_PROVENANCE_FIELDS
 
 
@@ -18,8 +19,9 @@ def write_forecaster_outputs(
     selected_zones: pd.DataFrame,
     contexts: list[dict[str, Any]],
     forecast_results: dict[str, Any],
-    manifest: dict[str, Any] | None = None,
-) -> dict[str, Path]:
+    manifest: dict[str, Any],
+    scenario_artifacts: dict[str, NativeForecasterArtifact],
+) -> ForecasterBundle:
     output_dir.mkdir(parents=True, exist_ok=True)
     selected_path = output_dir / "selected_zones.csv"
     contexts_path = output_dir / "context_snippets.json"
@@ -37,10 +39,7 @@ def write_forecaster_outputs(
     artifact_payload = {
         "schema_version": NATIVE_ARTIFACT_SCHEMA_VERSION,
         "artifact_type": "native_backend_reforecast",
-        "artifacts": {
-            str(zone_id): NativeForecasterArtifact.from_forecast_result(result).to_dict()
-            for zone_id, result in forecast_results.items()
-        },
+        "artifacts": {zone: artifact.to_dict() for zone, artifact in scenario_artifacts.items()},
     }
     artifact_path.write_text(
         json.dumps(artifact_payload, indent=2, ensure_ascii=False),
@@ -58,32 +57,28 @@ def write_forecaster_outputs(
         "forecaster_artifact_json": artifact_path,
     }
     outputs.update(metrics)
-    if manifest is not None:
-        provenance = {
-            str(zone): {key: result.summary.get(key) for key in (*MODEL_PROVENANCE_FIELDS, "model_parameters")}
-            for zone, result in forecast_results.items() if result.summary.get("model_id")
-        }
-        model_ids = {zone: values["model_id"] for zone, values in provenance.items()}
-        manifest_payload = {
-            **manifest,
-            "model_ids": model_ids,
-            "model_provenance": provenance,
-            "forecast_parameters": {**(manifest.get("forecast_parameters") or {}), "model_ids": model_ids},
-            "artifacts": {
-                "selected_zones": selected_path.name,
-                "context_snippets": contexts_path.name,
-                "forecast_metrics_csv": str(metrics_csv.relative_to(output_dir)),
-                "forecast_metrics_md": str(metrics_md.relative_to(output_dir)),
-                "forecast_details_dir": str(details_dir.relative_to(output_dir)),
-                "forecaster_artifact_json": artifact_path.name,
-            },
-        }
-        manifest_path.write_text(
-            json.dumps(manifest_payload, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        outputs["forecaster_manifest_json"] = manifest_path
-    return outputs
+    manifest_payload = {
+        **manifest,
+        "forecast_parameters": {**manifest["forecast_parameters"], "model_ids": manifest["model_ids"]},
+        "artifacts": {
+            "selected_zones": selected_path.name,
+            "context_snippets": contexts_path.name,
+            "forecast_metrics_csv": str(metrics_csv.relative_to(output_dir)),
+            "forecast_metrics_md": str(metrics_md.relative_to(output_dir)),
+            "forecast_details_dir": str(details_dir.relative_to(output_dir)),
+            "forecaster_artifact_json": artifact_path.name,
+        },
+    }
+    manifest_path.write_text(
+        json.dumps(manifest_payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    outputs["forecaster_manifest_json"] = manifest_path
+    return ForecasterBundle(
+        output_dir=output_dir, manifest_path=manifest_path, manifest=manifest_payload,
+        selected_zones=selected_zones, contexts=contexts, forecast_parameters=manifest["forecast_parameters"],
+        outputs=outputs, scenario_artifacts=scenario_artifacts,
+    )
 
 
 def write_forecast_outputs(

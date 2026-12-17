@@ -142,6 +142,7 @@ run:
 
 # Train only selected sites; reuse weights across origins, alpha and Agent modes for the same H/P.
 training:
+  use_historical_occupancy: true # 有历史占用数据时加入预测特征，缺失的区域沿用原模型
   train_ratio: 0.9 # chronological complete-window split; purge overlapping target windows
   validation_ratio: 0.1 # fraction of offline training samples held out for early stopping
   min_history_days: 45

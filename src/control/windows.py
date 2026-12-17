@@ -324,7 +324,7 @@ def build_pricing_windows_3h(
                 mean = pd.to_numeric(chunk[source_col], errors="coerce").mean(skipna=True)
                 window[output_col] = optional_number(mean) if source_col in {"s_price", "e_price"} else clean_context_value(mean)
         if "nRAIN" in chunk:
-            window["total_rain"] = clean_context_value(pd.to_numeric(chunk["nRAIN"], errors="coerce").sum(skipna=True))
+            window["total_rain"] = clean_context_value(pd.to_numeric(chunk["nRAIN"], errors="coerce").sum(min_count=1))
         if stress_thresholds is not None:
             stress_load = window.get("sum_predicted_kwh")
             stress_level = classify_load_stress(stress_load, stress_thresholds)

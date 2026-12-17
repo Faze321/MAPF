@@ -21,6 +21,7 @@ from src.training.windows import (
     DEFAULT_EXOG_COLS,
     KNOWN_EXOG_COLS,
     checked_training_frame,
+    future_covariate_windows,
     _positive_integer,
     raw_covariates,
     complete_target_indices,
@@ -154,7 +155,8 @@ def _xgb_features(frame: pd.DataFrame, targets: np.ndarray, state: dict[str, Any
         result[:, column + 1] = past.rolling(window).std(ddof=0).to_numpy()[targets]
         column += 2
     exog = _exog_features(frame, state)
-    result[:, column:] = exog[targets[:, None] + np.arange(horizon)].reshape(len(targets), horizon * exog.shape[1])
+    future = future_covariate_windows(frame, exog, targets, state)
+    result[:, column:] = future.reshape(len(targets), horizon * exog.shape[1])
     return result
 
 
@@ -227,6 +229,7 @@ def _lstm_dataset(frame: pd.DataFrame, targets: np.ndarray, state: dict[str, Any
     load = _normalized_load(frame, state).astype(np.float32)
     exog = _exog_features(frame, state)
     context, horizon = state["input_hours"], state["output_hours"]
+    future = future_covariate_windows(frame, exog, targets, state)
 
     class Windows(torch.utils.data.Dataset):
         def __len__(self):
@@ -237,7 +240,7 @@ def _lstm_dataset(frame: pd.DataFrame, targets: np.ndarray, state: dict[str, Any
             # Every encoder row pairs observed load with covariates at that same hour.
             features = np.column_stack([load[target - context:target],
                                         exog[target - context:target]])
-            return (torch.from_numpy(features), torch.from_numpy(exog[target:target + horizon]),
+            return (torch.from_numpy(features), torch.from_numpy(future[index]),
                     torch.from_numpy(load[target:target + horizon]))
 
     return Windows()
@@ -366,7 +369,9 @@ def _predictor(backend: str, model, state: dict[str, Any], *, rounds: int | list
             device = next(model.parameters()).device
             model.eval()
             features = np.column_stack([_normalized_load(context, state), _exog_features(context, state)]).astype(np.float32)
-            future_features = _exog_features(future, state)
+            future_features = future_covariate_windows(
+                combined, _exog_features(combined, state), np.array([count]), state,
+            )[0]
             with torch.inference_mode():
                 normalized = model(torch.from_numpy(features).unsqueeze(0).to(device),
                                    torch.from_numpy(future_features).unsqueeze(0).to(device)).cpu().numpy().reshape(-1)

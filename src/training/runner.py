@@ -15,6 +15,7 @@ import pandas as pd
 
 from src.config.training import TRAINABLE_BACKENDS, base_backend
 from src.config.values import dataset_path_key, normalize_forecast_model_name
+from src.data.occupancy import OCCUPANCY_POLICY, occupancy_columns
 from src.files import atomic_write_json, process_file_lock
 from src.training.weights import (
     DEFAULT_EXOG,
@@ -72,6 +73,12 @@ def _ensure_zone_model(
             parameters["adapter_implementation"] = "native_lora_v2"
         frame = assessment["frame"]
         start, end = assessment["validation_start"], assessment["validation_end"]
+        exog_key = f"{base_backend(backend)}_exog_cols"
+        parameters[exog_key] = occupancy_columns(
+            parameters[exog_key], frame.loc[frame["time"] < start], training_config.use_historical_occupancy,
+        )
+        if "occupancy" in parameters[exog_key]:
+            parameters["occupancy_policy"] = OCCUPANCY_POLICY
         signature = training_fingerprint(frame, data_dir=data_dir, zone_id=zone_id, backend=backend,
                                          parameters=parameters, validation_start=start, validation_end=end)
         current_path = folder / "current.json"

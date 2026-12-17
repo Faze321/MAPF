@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from src.config.run import CALIBRATION_METHOD, VALIDATION_BIAS_DAYS, validation_bias_days
+from src.data.occupancy import historical_occupancy
 from src.forecast.arrays import checked_raw_prediction
 from src.forecast.intervals import estimate_interval_half_width
 from src.metrics import compute_forecast_metrics
@@ -30,6 +31,8 @@ def estimate_validation_bias(
         context = past.iloc[offset:offset + history_hours]
         actual_day = validation.iloc[offset:offset + 24]
         covariates = known.iloc[offset:offset + prediction_hours]
+        if "occupancy" in covariates:
+            covariates = covariates.assign(occupancy=historical_occupancy(context, len(covariates)))
         raw = checked_raw_prediction(predict_raw(context, covariates).iloc[:24], actual_day["time"])
         blended = blend_with_diurnal(raw, diurnal_for_times(actual_day["time"], diurnal), alpha)
         actual = actual_day["actual_kwh"].to_numpy(dtype=np.float64)

@@ -180,8 +180,11 @@ class TrainingConfig:
     defaults: dict[str, Any] = field(default_factory=dict)
     dataset_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     zone_overrides: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
+    use_historical_occupancy: bool = True
 
     def __post_init__(self):
+        if not isinstance(self.use_historical_occupancy, bool):
+            raise ValueError("training.use_historical_occupancy must be a boolean")
         for key in ("min_history_days", "min_samples", "sample_stride_hours", "seed", "lstm_workers", "xgboost_workers"):
             value = getattr(self, key)
             minimum = 0 if key == "seed" else 1

@@ -12,7 +12,8 @@ from src.control.windows import (
     clean_context_value,
     load_stress_thresholds,
 )
-from src.forecast.engine import ForecastResult, forecast_zone
+from src.data.occupancy import historical_occupancy
+from src.forecast.engine import ForecastResult, compact_profile, forecast_zone, summarize_occupancy
 from src.pipeline.errors import PipelineStageError
 
 
@@ -82,6 +83,7 @@ def build_contexts(
     chronos_repo: str,
     chronos_context_hours: int,
     chronos_device: str,
+    use_historical_occupancy: bool = True,
     zone_model_references: dict[str, dict[str, Any]] | None = None,
     raw_prediction_cache: dict | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, ForecastResult]]:
@@ -117,6 +119,7 @@ def build_contexts(
                 service_price=pipeline_data.service_price,
                 energy_price=pipeline_data.energy_price,
                 occupancy=pipeline_data.occupancy,
+                use_historical_occupancy=use_historical_occupancy,
                 weather=zone_weather,
                 profile=profile,
                 forecast_origin=start,
@@ -170,6 +173,42 @@ def build_contexts(
         }
         contexts.append(context)
     return contexts, forecast_results
+
+
+def refresh_legacy_contexts(bundle, data) -> None:
+    """Repair older agent inputs in memory without changing saved forecasts or their files."""
+    profiles = data.profiles.set_index("zone_id")
+    for context in bundle.contexts:
+        if (context.get("occupancy") or {}).get("source"):
+            continue
+        zone = str(context["zone_id"])
+        origin = pd.Timestamp(context["forecast_origin"])
+        hours = int(bundle.forecast_parameters["history_days"]) * 24
+        times = pd.date_range(end=origin, periods=hours + 1, freq="h")[:-1]
+        history = data.occupancy.set_index("time").reindex(index=times, columns=[zone])
+        history = history.rename(columns={zone: "occupancy"})
+        context["occupancy"] = summarize_occupancy(history)
+        profile = compact_profile(profiles.loc[zone].to_dict())
+        context["profile"] = profile
+        capacity = profile["capacity_kw_proxy"]
+        context["capacity_kw_proxy"] = capacity
+        peak = context.get("forecast_peak_kwh")
+        context["peak_capacity_ratio"] = (round(peak / capacity, 3)
+                                          if peak is not None and capacity and capacity > 0 else None)
+        if profile["mean_service_price"] is None:
+            for key in ("mean_service_price", "min_service_price", "max_service_price"):
+                context.setdefault("price", {})[key] = None
+        rows = context.get("hourly_forecast", [])
+        estimates = pd.Series(historical_occupancy(history, len(rows)),
+                              index=pd.date_range(origin, periods=len(rows), freq="h"))
+        for row in rows:
+            row["occupancy"] = clean_context_value(estimates.get(pd.Timestamp(row["time"])))
+        context.setdefault("hourly_averages", {})["mean_occupancy"] = clean_context_value(estimates.mean())
+        for window in context.get("pricing_windows_3h", []):
+            start, end = pd.Timestamp(window["window_start"]), pd.Timestamp(window["window_end"])
+            window["mean_occupancy"] = clean_context_value(estimates.loc[start:end].mean())
+            if (context.get("weather") or {}).get("total_rain") is None:
+                window["total_rain"] = None
 
 
 def build_agent_hourly_data(hourly: pd.DataFrame) -> list[dict[str, Any]]:

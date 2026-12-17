@@ -203,6 +203,9 @@ def validate_canonical_timeseries(frame: pd.DataFrame, *, allow_zero_energy_pric
 
 def validate_static_zone_features(static: pd.DataFrame, timeseries: pd.DataFrame) -> pd.DataFrame:
     result = static.copy()
+    # Older CHARGED caches used the non-canonical spelling.
+    if "charger_count" in result and "charge_count" not in result:
+        result = result.rename(columns={"charger_count": "charge_count"})
     if CANONICAL_ZONE_COLUMN not in result:
         result = pd.DataFrame(
             {CANONICAL_ZONE_COLUMN: sorted(timeseries[CANONICAL_ZONE_COLUMN].astype(str).unique())}

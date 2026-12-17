@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from src.data.canonical import valid_energy_prices
+from src.data.occupancy import occupancy_windows
 
 DEFAULT_EXOG_COLS = ["T", "U", "nRAIN", "e_price", "s_price", "is_weekend", "temp_price_idx"]
 KNOWN_EXOG_COLS = frozenset([*DEFAULT_EXOG_COLS, "hour", "occupancy"])
@@ -56,6 +57,28 @@ def raw_covariates(frame: pd.DataFrame, columns: list[str]) -> np.ndarray:
     result = np.column_stack(arrays) if arrays else np.empty((len(frame), 0), dtype=float)
     result[~np.isfinite(result)] = np.nan
     return result
+
+
+def future_covariate_windows(frame: pd.DataFrame, features: np.ndarray, targets: np.ndarray,
+                             state: dict[str, Any]) -> np.ndarray:
+    """Keep observed encoder rows intact and replace occupancy in each decoder window."""
+    horizon = state["output_hours"]
+    future = features[targets[:, None] + np.arange(horizon)]
+    columns = state["exog_cols"]
+    if "occupancy" not in columns:
+        return future
+    index = columns.index("occupancy")
+    estimates = occupancy_windows(frame, targets, state["input_hours"], horizon)
+    missing = np.isnan(estimates)
+    if state["backend"] in {"xgboost", "lstm"}:
+        # Direct models append one missingness flag per covariate.
+        future[:, :, index - len(columns)] = missing
+    if "exog_medians" in state:
+        estimates[missing] = state["exog_medians"][index]
+    if state["backend"] == "lstm":
+        estimates = (estimates - state["feature_mean"][index]) / state["feature_std"][index]
+    future[:, :, index] = estimates
+    return future
 
 
 def canonical_zone_frame(dataset: Any, zone_id: str) -> pd.DataFrame:

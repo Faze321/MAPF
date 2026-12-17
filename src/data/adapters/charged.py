@@ -55,17 +55,15 @@ class ChargedDatasetAdapter(DatasetAdapter):
             identifiers = [c for c in ("site_id", "site") if c in raw]
             if len(identifiers) != 1:
                 raise ValueError("CHARGED sites.csv must have one site_id or site identifier")
-            raw = raw.rename(columns={identifiers[0]: "zone_id", "charger_num": "charger_count"})
+            raw = raw.rename(columns={identifiers[0]: "zone_id", "charger_num": "charge_count"})
             # Do not expose total_volume, total_duration or avg_power: they include future targets.
-            keep = [c for c in ("zone_id", "longitude", "latitude", "charger_count", "area", "perimeter") if c in raw]
+            keep = [c for c in ("zone_id", "longitude", "latitude", "charge_count", "area", "perimeter") if c in raw]
             static = static.merge(raw[keep], on="zone_id", how="left", validate="one_to_one")
             static["station_count"] = 1
             # Assign against every original site before selecting eligible sites.
             poi = urban_ev_poi_zone_counts(spec.path / "poi.csv", raw[keep])
             if not poi.empty:
                 static = static.merge(poi, on="zone_id", how="left")
-                cols = [c for c in static if c.startswith("poi_")]
-                static[cols] = static[cols].fillna(0)
         return finalize(frame, static, excluded=excluded, load_unit="kWh per hour", price_unit="source local currency/kWh",
                         city=spec.path.name, source="https://github.com/IntelligentSystemsLab/CHARGED",
                         selection_policy=f"complete finite hourly energy and {required} electricity price; no invented tariffs",

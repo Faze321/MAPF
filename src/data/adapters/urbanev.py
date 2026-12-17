@@ -145,29 +145,31 @@ def urban_ev_static_features(data_dir: Path, timeseries: pd.DataFrame) -> pd.Dat
         return zones
     inf = pd.read_csv(path)
     zone_column = discover_column(inf.columns, ["TAZID", "zone_id", "zone"], required=True)
-    aggregations: dict[str, tuple[str, str]] = {}
+    aggregations = {}
     candidates = {
         "station_count": ("station_id", "count"),
         "longitude": ("longitude", "mean"),
         "latitude": ("latitude", "mean"),
-        "charge_count": ("charge_count", "sum"),
         "area": ("area", "first"),
         "perimeter": ("perimeter", "first"),
     }
     for output, (source, operation) in candidates.items():
         if source in inf:
             aggregations[output] = (source, operation)
+    if "charge_count" in inf:
+        inf["charge_count"] = pd.to_numeric(inf["charge_count"], errors="coerce")
+        aggregations["charge_count"] = ("charge_count", lambda values: values.sum(min_count=1))
+    if not aggregations:
+        return zones
     static = inf.groupby(zone_column).agg(**aggregations).reset_index()
     static = static.rename(columns={zone_column: CANONICAL_ZONE_COLUMN})
     static[CANONICAL_ZONE_COLUMN] = static[CANONICAL_ZONE_COLUMN].astype(str)
     if "charge_count" in static:
-        static["capacity_kw_proxy"] = pd.to_numeric(static["charge_count"], errors="coerce").fillna(0) * 11.0
+        static["capacity_kw_proxy"] = static["charge_count"] * 11.0
     static = zones.merge(static, on=CANONICAL_ZONE_COLUMN, how="left")
     poi_counts = urban_ev_poi_zone_counts(data_dir / "poi.csv", static)
     if not poi_counts.empty:
         static = static.merge(poi_counts, on=CANONICAL_ZONE_COLUMN, how="left")
-        poi_columns = [column for column in static if column.startswith("poi_")]
-        static[poi_columns] = static[poi_columns].fillna(0).astype(int)
     return static
 
 
@@ -210,4 +212,6 @@ def urban_ev_poi_zone_counts(poi_path: Path, zones: pd.DataFrame) -> pd.DataFram
         assigned["poi_food"] = normalized.str.contains("food|beverage|restaurant").astype(int)
         assigned["poi_business"] = normalized.str.contains("business|residential|office").astype(int)
         assigned["poi_lifestyle"] = normalized.str.contains("lifestyle|service|leisure").astype(int)
-    return assigned.groupby(CANONICAL_ZONE_COLUMN, as_index=False).sum(numeric_only=True)
+    # Only located zones participated in assignment. An unlocated zone has unknown counts.
+    counts = assigned.groupby(CANONICAL_ZONE_COLUMN).sum(numeric_only=True)
+    return counts.reindex(zone_ids, fill_value=0).reset_index()

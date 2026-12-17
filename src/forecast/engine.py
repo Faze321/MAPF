@@ -11,6 +11,7 @@ import pandas as pd
 from src.config.run import CALIBRATION_METHOD, VALIDATION_BIAS_DAYS, validation_bias_days
 from src.config.training import FORECAST_BACKENDS, LORA_BACKENDS, base_backend
 from src.config.values import normalize_forecast_model_name
+from src.data.occupancy import OCCUPANCY_POLICY, historical_occupancy, occupancy_columns
 from src.forecast.arrays import checked_raw_prediction, require_fitted_backend
 from src.forecast.backends import prepare_forecast_backend
 from src.forecast.calibration import (
@@ -59,6 +60,7 @@ def forecast_zone(
     chronos_context_hours: int = 840,
     chronos_exog_cols: list[str] | None = None,
     chronos_device: str = "auto",
+    use_historical_occupancy: bool = True,
     model_reference: dict[str, Any] | None = None,
     raw_prediction_cache: dict | None = None,
 ) -> ForecastResult:
@@ -91,7 +93,8 @@ def forecast_zone(
     history_start = validation_start - pd.Timedelta(days=history_days)
     history_end = validation_start - pd.Timedelta(hours=1)
 
-    zone_frame = build_zone_model_frame(load, service_price, energy_price, occupancy, weather, zone_id)
+    observed = occupancy.loc[occupancy["time"] < forecast_origin]
+    zone_frame = build_zone_model_frame(load, service_price, energy_price, observed, weather, zone_id)
     history = zone_frame[(zone_frame["time"] >= history_start) & (zone_frame["time"] <= history_end)]
     validation = zone_frame[zone_frame["time"].between(validation_start, validation_end)] if validation_bias else None
     forecast_features = zone_frame[(zone_frame["time"] >= forecast_origin) & (zone_frame["time"] <= forecast_end)].copy()
@@ -99,6 +102,24 @@ def forecast_zone(
         raise ValueError(f"Zone {zone_id} requires a complete history window of {history_days * 24} hours")
     future_times = pd.date_range(forecast_origin, periods=horizon_hours, freq="h")
     forecast_features = forecast_features.set_index("time").reindex(future_times).rename_axis("time").reset_index()
+    recent = zone_frame.loc[zone_frame["time"] < forecast_origin].tail(history_days * 24)
+    forecast_features["occupancy"] = historical_occupancy(recent, horizon_hours)
+    # A trained model's feature set is frozen at preparation time.
+    trained = (model_reference or {}).get("parameters", {})
+    if model_family in {"timesfm", "chronos"}:
+        columns = trained.get(f"{model_family}_exog_cols")
+        if columns is None:
+            requested = timesfm_exog_cols if model_family == "timesfm" else chronos_exog_cols
+            columns = occupancy_columns(requested, recent, use_historical_occupancy)
+            # Native foundation models would otherwise fill absent channels with zeros.
+            optional = {"T", "U", "nRAIN", "s_price", "temp_price_idx", "occupancy"}
+            columns = [name for name in columns if name not in optional or (
+                name in recent and recent[name].notna().any() and forecast_features[name].notna().any()
+            )]
+        if model_family == "timesfm":
+            timesfm_exog_cols = columns
+        else:
+            chronos_exog_cols = columns
 
     hourly = forecast_load(
         history,
@@ -147,8 +168,8 @@ def forecast_zone(
         **summarize_price(energy_price, zone_id, history_start, forecast_end, "energy"),
     }
     weather_summary = summarize_weather(weather, forecast_origin, forecast_end)
-    occupancy_summary = summarize_occupancy(occupancy, zone_id, history_start, forecast_end)
-    capacity = float(profile.get("capacity_kw_proxy", 0.0) or 0.0)
+    occupancy_summary = summarize_occupancy(recent)
+    capacity = finite_round(profile.get("capacity_kw_proxy"), 2)
     forecast_total = float(hourly["predicted_kwh"].sum())
     forecast_peak = float(hourly["predicted_kwh"].max())
     previous_window = history.tail(horizon_hours)
@@ -157,7 +178,7 @@ def forecast_zone(
     actual_total = float(hourly["actual_kwh"].sum()) if hourly["actual_kwh"].notna().any() else None
     actual_peak = float(hourly["actual_kwh"].max()) if hourly["actual_kwh"].notna().any() else None
 
-    peak_capacity_ratio = forecast_peak / capacity if capacity > 0 else 0.0
+    peak_capacity_ratio = forecast_peak / capacity if capacity and capacity > 0 else None
     stress_level = str(profile.get("grid_stress_level") or "Low")
     summary = {
         "zone_id": zone_id,
@@ -192,8 +213,8 @@ def forecast_zone(
         "mape_pct": metrics.get("MAPE_pct"),
         "rae": metrics.get("RAE"),
         "wape_pct": metrics.get("WAPE_pct"),
-        "capacity_kw_proxy": round(capacity, 2),
-        "peak_capacity_ratio": round(peak_capacity_ratio, 3),
+        "capacity_kw_proxy": capacity,
+        "peak_capacity_ratio": finite_round(peak_capacity_ratio, 3),
         "grid_stress_level": stress_level,
         "price": price_summary,
         "weather": weather_summary,
@@ -326,6 +347,9 @@ def forecast_load(
     # Actuals may exist for evaluation but must never reach a backend's future features.
     future = (future_source.drop(columns=["actual_kwh", "load"], errors="ignore")
               .set_index("time").reindex(future_times).rename_axis("time").reset_index())
+    # Older saved artifacts may still carry observed occupancy in known_future.
+    if "occupancy" in future or "occupancy" in past:
+        future["occupancy"] = historical_occupancy(past.tail(history_hours), horizon_hours)
 
     if fitted_state is not None:
         require_fitted_backend(fitted_state, backend)
@@ -488,11 +512,11 @@ def summarize_price(
     start: pd.Timestamp,
     end: pd.Timestamp,
     price_type: str,
-) -> dict[str, float]:
+) -> dict[str, float | None]:
     if price_type not in {"service", "energy"}:
         raise ValueError(f"Unsupported price_type: {price_type}")
     frame = price[(price["time"] >= start) & (price["time"] <= end)]
-    values = frame[zone_id].replace(0, np.nan).astype(float)
+    values = frame[zone_id].astype(float)
     return {
         f"mean_{price_type}_price": finite_round(values.mean(skipna=True), 4),
         f"min_{price_type}_price": finite_round(values.min(skipna=True), 4),
@@ -500,12 +524,13 @@ def summarize_price(
     }
 
 
-def summarize_occupancy(occupancy: pd.DataFrame, zone_id: str, start: pd.Timestamp, end: pd.Timestamp) -> dict[str, float]:
-    frame = occupancy[(occupancy["time"] >= start) & (occupancy["time"] <= end)]
-    values = frame[zone_id].astype(float)
+def summarize_occupancy(history: pd.DataFrame) -> dict[str, Any]:
+    values = pd.to_numeric(history.get("occupancy", pd.Series(dtype=float)), errors="coerce")
+    values = values.where(np.isfinite(values))
     return {
-        "mean": round(float(values.mean() or 0), 2),
-        "peak": round(float(values.max() or 0), 2),
+        "source": OCCUPANCY_POLICY if values.notna().any() else "unavailable",
+        "mean": finite_round(values.mean(), 2),
+        "peak": finite_round(values.max(), 2),
     }
 
 
@@ -567,21 +592,21 @@ def compact_profile(profile: dict[str, Any]) -> dict[str, Any]:
 
 
 def round_float(value: Any) -> Any:
+    if pd.isna(value):
+        return None
     if isinstance(value, (float, np.floating)):
-        return round(float(value), 4)
+        return finite_round(value, 4)
     if isinstance(value, (int, np.integer)):
         return int(value)
     return value
 
 
-def finite_round(value: Any, ndigits: int) -> float:
+def finite_round(value: Any, ndigits: int) -> float | None:
     try:
         number = float(value)
     except (TypeError, ValueError):
-        return 0.0
-    if np.isnan(number) or np.isinf(number):
-        return 0.0
-    return round(number, ndigits)
+        return None
+    return round(number, ndigits) if np.isfinite(number) else None
 
 
 def pct_change(current: float, baseline: float) -> float:

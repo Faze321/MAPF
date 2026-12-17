@@ -144,7 +144,7 @@ def validated_profiles(profiles: pd.DataFrame) -> pd.DataFrame:
         raise ValueError(f"Zone profiles contain duplicate zone ids: {', '.join(duplicates)}")
     for column in SCORE_FEATURES:
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
-        if frame[column].notna().sum() == 0:
+        if column != "charge_count" and not column.startswith("poi_") and frame[column].isna().all():
             raise ValueError(f"Zone selection feature {column} contains no numeric values.")
     return frame.reset_index(drop=True)
 

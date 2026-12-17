@@ -93,16 +93,15 @@ def apply_price_conditioned_baseline_forecasts(
         )
         conditioned_hourly["hour"] = pd.to_datetime(conditioned_hourly["time"]).dt.hour
         conditioned_hourly["is_weekend"] = pd.to_datetime(conditioned_hourly["time"]).dt.dayofweek >= 5
-        for source, column in (
-            (pipeline_data.service_price, "s_price"),
-            (pipeline_data.occupancy, "occupancy"),
-        ):
-            if zone_id in source:
-                conditioned_hourly = conditioned_hourly.merge(
-                    source[["time", zone_id]].rename(columns={zone_id: column}),
-                    on="time",
-                    how="left",
-                )
+        if zone_id in pipeline_data.service_price:
+            conditioned_hourly = conditioned_hourly.merge(
+                pipeline_data.service_price[["time", zone_id]].rename(columns={zone_id: "s_price"}),
+                on="time", how="left",
+            )
+        # Each price trial uses exactly the same historical estimates as R0.
+        estimates = {pd.Timestamp(row["time"]): row.get("occupancy")
+                     for row in context.get("hourly_forecast", []) if row.get("time")}
+        conditioned_hourly["occupancy"] = pd.to_datetime(conditioned_hourly["time"]).map(estimates)
         weather_columns = [
             column for column in ("T", "U", "nRAIN") if column in pipeline_data.weather
         ]

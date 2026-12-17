@@ -27,7 +27,7 @@ from src.forecast.artifact import NativeForecasterArtifact
 from src.forecast.parameters import forecast_runtime_parameters, make_forecast_parameters
 from src.paths import forecast_output_dir
 from src.pipeline.agent_stage import AgentStage
-from src.pipeline.context import build_contexts
+from src.pipeline.context import build_contexts, refresh_legacy_contexts
 from src.pipeline.errors import stage_errors
 from src.results.forecast import write_forecaster_outputs
 from src.results.manifest import (
@@ -218,8 +218,11 @@ def run_pipeline(
         bundle = _forecast_bundle(
             forecaster_dir, data=data, selected=selected_zones, thresholds=thresholds,
             parameters=forecast_parameters, references=references, raw_prediction_cache=raw_prediction_cache,
+            use_historical_occupancy=training_config.use_historical_occupancy,
             data_dir=data_dir, weather_file=weather_file, adapter=dataset_spec.adapter,
         )
+    else:
+        refresh_legacy_contexts(bundle, data)
     if pipeline_stage == "forecaster":
         return bundle.outputs
 
@@ -292,11 +295,13 @@ def _forecast_bundle(
     directory: Path, *, data: PipelineData, selected: pd.DataFrame, thresholds: pd.DataFrame,
     parameters: dict[str, Any], references: dict[str, dict[str, Any]], raw_prediction_cache: dict | None,
     data_dir: Path, weather_file: str, adapter: str,
+    use_historical_occupancy: bool = True,
 ) -> ForecasterBundle:
     with stage_errors("build_contexts"):
         contexts, results = build_contexts(
             pipeline_data=data, selected_zones=selected, zone_load_thresholds=thresholds,
             zone_model_references=references,
+            use_historical_occupancy=use_historical_occupancy,
             raw_prediction_cache={} if raw_prediction_cache is None else raw_prediction_cache,
             **forecast_runtime_parameters(parameters),
         )

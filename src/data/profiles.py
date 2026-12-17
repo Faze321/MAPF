@@ -20,6 +20,9 @@ from src.data.canonical import (
 from src.files import atomic_write_dataframe
 
 
+PROFILE_VERSION = 2
+
+
 @dataclass(frozen=True)
 class PipelineData:
     load: pd.DataFrame
@@ -57,9 +60,9 @@ def build_zone_profiles_from_canonical(
     if cache_file.is_file() and not force_cache:
         try:
             cached = pd.read_csv(cache_file, dtype={"zone_id": str})
-            if "profile_cutoff" in cached and (
-                cached["profile_cutoff"] == pd.Timestamp(forecast_origin).isoformat()
-            ).all():
+            if ("profile_version" in cached and cached["profile_version"].eq(PROFILE_VERSION).all()
+                    and "profile_cutoff" in cached
+                    and cached["profile_cutoff"].eq(pd.Timestamp(forecast_origin).isoformat()).all()):
                 return cached
         except (OSError, pd.errors.ParserError, ValueError):
             pass
@@ -92,40 +95,19 @@ def build_zone_profiles_from_canonical(
             how="left",
         )
 
-    profile_defaults = {
-        "station_count": 0,
-        "charge_count": 0,
-        "capacity_kw_proxy": 0.0,
-        "area": 0.0,
-        "longitude": 0.0,
-        "latitude": 0.0,
-        "poi_food": 0,
-        "poi_business": 0,
-        "poi_lifestyle": 0,
-        "poi_total": 0,
-        "mean_service_price": 0.0,
-        "service_price_std": 0.0,
-        "historical_min_service_price": 0.0,
-        "historical_max_service_price": 0.0,
-    }
-    for column, default in profile_defaults.items():
-        if column not in profiles:
-            profiles[column] = default
-        else:
-            profiles[column] = profiles[column].fillna(default)
-    area_sq_km = (pd.to_numeric(profiles["area"], errors="coerce").fillna(0) / 1_000_000).replace(0, np.nan)
-    for column in ("poi_food", "poi_business", "poi_lifestyle"):
-        profiles[f"{column}_density"] = pd.to_numeric(
-            profiles[column], errors="coerce"
-        ).fillna(0) / area_sq_km
-    profiles["poi_total_density"] = pd.to_numeric(
-        profiles["poi_total"], errors="coerce"
-    ).fillna(0) / area_sq_km
-    profiles["peak_capacity_ratio"] = safe_divide(
-        profiles["peak_load_kwh"].to_numpy(),
-        pd.to_numeric(profiles["capacity_kw_proxy"], errors="coerce").fillna(0).to_numpy(),
-    )
-    profiles = profiles.replace([np.inf, -np.inf], np.nan).fillna(0)
+    for column in (
+        "station_count", "charge_count", "capacity_kw_proxy", "area", "longitude", "latitude",
+        "poi_food", "poi_business", "poi_lifestyle", "poi_total", "mean_service_price",
+        "service_price_std", "historical_min_service_price", "historical_max_service_price",
+    ):
+        profiles[column] = pd.to_numeric(profiles.get(column, np.nan), errors="coerce")
+    area_sq_km = profiles["area"].where(profiles["area"] > 0) / 1_000_000
+    for column in ("poi_food", "poi_business", "poi_lifestyle", "poi_total"):
+        profiles[f"{column}_density"] = profiles[column] / area_sq_km
+    capacity = profiles["capacity_kw_proxy"]
+    profiles["peak_capacity_ratio"] = profiles["peak_load_kwh"] / capacity.where(capacity > 0)
+    profiles = profiles.replace([np.inf, -np.inf], np.nan)
+    profiles["profile_version"] = PROFILE_VERSION
     profiles["load_source_file"] = "canonical_dataset"
     profiles["profile_cutoff"] = cutoff.isoformat()
     atomic_write_dataframe(profiles, cache_file)
@@ -167,13 +149,13 @@ def compute_price_features(
 ) -> pd.DataFrame:
     if price_type not in {"service", "energy"}:
         raise ValueError(f"Unsupported price_type: {price_type}")
-    values = price[zone_ids].astype(float).replace(0, np.nan)
+    values = price[zone_ids].astype(float)
     features = pd.DataFrame({"zone_id": zone_ids})
-    features[f"mean_{price_type}_price"] = values.mean().fillna(0).to_numpy()
-    features[f"{price_type}_price_std"] = values.std().fillna(0).to_numpy()
+    features[f"mean_{price_type}_price"] = values.mean().to_numpy()
+    features[f"{price_type}_price_std"] = values.std().to_numpy()
     if price_type == "service":
-        features["historical_min_service_price"] = values.min().fillna(0).to_numpy()
-        features["historical_max_service_price"] = values.max().fillna(0).to_numpy()
+        features["historical_min_service_price"] = values.min().to_numpy()
+        features["historical_max_service_price"] = values.max().to_numpy()
     return features
 
 

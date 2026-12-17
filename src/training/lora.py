@@ -19,10 +19,12 @@ import numpy as np
 import pandas as pd
 
 from src.config.training import LORA_BACKENDS, base_backend
+from src.data.occupancy import historical_occupancy
 from src.training.windows import (
     DEFAULT_EXOG_COLS,
     KNOWN_EXOG_COLS,
     checked_training_frame,
+    future_covariate_windows,
     raw_covariates,
     complete_target_indices,
 )
@@ -262,6 +264,8 @@ def train_foundation_model(backend: str, frame: pd.DataFrame, validation_start: 
                  prediction_mode="direct_window", adapter_type="lora")
     load = frame["actual_kwh"].to_numpy(dtype=np.float32)
     covariates = _covariates(frame, state)
+    targets = np.concatenate([train, valid])
+    future_windows = future_covariate_windows(frame, covariates, targets, state)
     device = next(model.parameters()).device
     optimizer = torch.optim.AdamW([value for value in model.parameters() if value.requires_grad],
                                   lr=p[f"{family}_learning_rate"], weight_decay=p[f"{family}_weight_decay"])
@@ -274,8 +278,8 @@ def train_foundation_model(backend: str, frame: pd.DataFrame, validation_start: 
     def tensors(indices):
         h, out = p["input_hours"], p["output_hours"]
         arrays = ([load[i - h:i] for i in indices], [load[i:i + out] for i in indices],
-                  [covariates[i - h:i] for i in indices], [covariates[i:i + out] for i in indices])
-        return [torch.as_tensor(np.stack(values), device=device, dtype=torch.float32) for values in arrays]
+                  [covariates[i - h:i] for i in indices], future_windows[np.searchsorted(targets, indices)])
+        return [torch.as_tensor(np.asarray(values), device=device, dtype=torch.float32) for values in arrays]
 
     for epoch in range(1, p[f"{family}_epochs"] + 1):
         model.train()
@@ -363,6 +367,8 @@ def load_foundation_predictor(backend: str, model_dir: Path):
         if not times.diff().iloc[1:].eq(pd.Timedelta(hours=1)).all():
             raise ValueError("LoRA prediction windows must be continuous and adjacent")
         values = context["actual_kwh"].to_numpy(dtype=np.float32)
+        if "occupancy" in state["exog_cols"]:
+            future = future.assign(occupancy=historical_occupancy(context, out))
         past_cov, future_cov = _covariates(context, state), _covariates(future, state)
         cols = state["exog_cols"]
         if family == "timesfm":

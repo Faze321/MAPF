@@ -88,7 +88,8 @@ def _context_prompt(
 ) -> str:
     # Static instructions, reusable forecast context, then changing Agent reports.
     return (
-        instructions + "\n\nContext:\n" + context_json(context)
+        instructions + "\nHourly and window occupancy are historical estimates. "
+        "Null fields are unavailable. Use only observed or estimated values supplied.\n\nContext:\n" + context_json(context)
         + "".join(_json_section(label, value) for label, value in reports)
     )
 

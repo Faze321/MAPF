@@ -136,7 +136,7 @@ def build_retry_context(
             context["hourly_averages"] = build_hourly_averages(frame)
             context["daily_forecast_kwh"] = daily_totals(frame, "predicted_kwh")
             capacity = context.get("capacity_kw_proxy")
-            context["peak_capacity_ratio"] = context["forecast_peak_kwh"] / capacity if capacity else 0.0
+            context["peak_capacity_ratio"] = context["forecast_peak_kwh"] / capacity if capacity and capacity > 0 else None
             prior_total = context.get("previous_comparable_total_kwh")
             if prior_total is not None:
                 context["predicted_change_pct"] = pct_change(context["forecast_total_kwh"], prior_total)

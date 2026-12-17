@@ -111,12 +111,13 @@ def heuristic_behavior(context: dict[str, Any]) -> dict[str, Any]:
     if shape["evening_17_22"] >= shape["morning_7_10"]:
         drivers.append("evening lift")
     profile = context.get("profile") or {}
-    poi_total = profile.get("poi_total", 0)
+    poi_total = profile.get("poi_total")
+    if poi_total is not None:
+        drivers.append(f"the local POI mix of {poi_total} assigned POIs")
     return {
         "agent_reasoning": (
             f"For the {horizon_days}-day window from {forecast_origin} to {forecast_end}, "
-            f"{category} demand is best explained by {', '.join(drivers)} and the "
-            f"local POI mix of {poi_total} assigned POIs."
+            f"{category} demand is best explained by {', '.join(drivers)}."
         ),
         "reasoning_summary": (
             f"Demand is explained by {', '.join(drivers)} together with the local "

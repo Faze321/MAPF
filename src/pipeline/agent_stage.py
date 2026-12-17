@@ -9,7 +9,7 @@ import pandas as pd
 
 from src.agents.chains import run_all_zone_chains
 from src.agents.client import AgentChatClient
-from src.config.agent import AgentConfig, agent_chain_mode
+from src.config.agent import ABLATION_ROLES, AgentConfig, agent_chain_mode
 from src.config.run import VALIDATION_BIAS_DAYS
 from src.control.loop import run_control_loop
 from src.data.profiles import PipelineData
@@ -38,6 +38,7 @@ class AgentStage:
     temperature: float
     dry_run: bool
     precomputed_window_data: Path | str | None
+    agent_ablation: str | None = None
 
     @property
     def backend(self) -> str:
@@ -60,6 +61,9 @@ class AgentStage:
                 dataset_fingerprint=self.data.dataset_fingerprint,
                 cache_keys=self.data.cache_keys or {}, feature_manifest=self.data.feature_manifest or {},
             )
+            if self.agent_ablation:
+                manifest["agent_ablation"] = self.agent_ablation
+                manifest["agent_roles"] = list(ABLATION_ROLES[self.agent_ablation])
             if metrics:
                 manifest["sglang_metrics"] = {
                     "scope": "server",
@@ -112,6 +116,7 @@ class AgentStage:
                     client = AgentChatClient(config)
                     await client.start_metrics(self.output_dir, context={
                         "agent_mode": self.agent_mode, "forecast_backend": self.backend,
+                        **({"agent_ablation": self.agent_ablation} if self.agent_ablation else {}),
                         "forecast_origin": str(self.bundle.forecast_parameters["forecast_origin"]),
                         "dataset": Path(self.bundle.manifest["data_source"]["data_dir"]).name,
                         "dataset_fingerprint": self.data.dataset_fingerprint,
@@ -119,10 +124,12 @@ class AgentStage:
                     })
                 proposals = await run_all_zone_chains(
                     contexts, client=client, temperature=self.temperature, heuristic_source=source, chain_mode=chain_mode,
+                    agent_ablation=self.agent_ablation,
                 )
             with stage_errors("price_conditioned_forecast"):
                 reports = await run_control_loop(
                     reports=proposals, contexts=contexts, client=client, heuristic_source=source,
+                    agent_ablation=self.agent_ablation,
                     agent_mode=self.agent_mode, temperature=self.temperature, pipeline_data=self.data,
                     zone_load_thresholds=self.thresholds, price_change_reference=self.data.price_change_reference,
                     forecast_parameters=self.bundle.forecast_parameters, scenario_artifacts=self.bundle.scenario_artifacts,

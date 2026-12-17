@@ -5,6 +5,7 @@ from typing import Any
 
 import pandas as pd
 
+from src.control.policy import MEDIUM_STRESS
 from src.results.price_range import PRICE_RANGE_TABLES
 
 EXPERIMENT_TABLES = (
@@ -13,6 +14,7 @@ EXPERIMENT_TABLES = (
     "control_attempt_trace",
 )
 GROUP_COLUMNS = ["backend", "agent_mode", "diurnal_blend_alpha", "validation_bias", "validation_days"]
+ABLATION_COLUMNS = [*GROUP_COLUMNS, "agent_ablation"]
 STAT_COLUMNS = ["metric", "n", "mean", "std", "sem", "min", "max"]
 SUMMARY_COLUMNS = [*GROUP_COLUMNS, *STAT_COLUMNS]
 SUMMARY_METRICS = {
@@ -29,9 +31,12 @@ SUMMARY_METRICS = {
 class ExperimentTables:
     """Collect one complete run at a time and write dataset-level reports."""
 
-    def __init__(self, directory: Path, *, include_price_ranges: bool):
+    def __init__(self, directory: Path, *, include_price_ranges: bool, ablations: list[str] | None = None):
         self.directory = directory
+        self.ablations = ablations
         names = EXPERIMENT_TABLES + (PRICE_RANGE_TABLES if include_price_ranges else ())
+        if ablations:
+            names += ("control_final_windows",)
         self.frames: dict[str, list[pd.DataFrame]] = {name: [] for name in names}
 
     def collect(self, outputs: dict[str, Path], metadata: dict[str, Any]) -> None:
@@ -56,6 +61,8 @@ class ExperimentTables:
             if name in SUMMARY_METRICS:
                 label, metrics = SUMMARY_METRICS[name]
                 summaries[label] = _numeric_summary(frame, metrics)
+            if name == "control_final_windows":
+                summaries["agent_ablation"] = _ablation_summary(frame, self.ablations)
 
         summaries["decision_quality"] = _decision_summary(summaries["price"], summaries["rationale"])
         for label, summary in summaries.items():
@@ -63,6 +70,36 @@ class ExperimentTables:
             paths[f"experiment_{label}_summary_csv"] = path
             summary.to_csv(path, index=False)
         return paths
+
+
+def _ablation_summary(frame: pd.DataFrame, groups: list[str]) -> pd.DataFrame:
+    """Count only paired windows; a failed run in one arm cannot improve another arm's cohort."""
+    columns = [*ABLATION_COLUMNS, "matched_windows", "excluded_unpaired_windows", "initial_medium",
+               "final_medium", "recovered", "lost", "net_gain", "recovery_rate_pct", "final_medium_rate_pct"]
+    if frame.empty:
+        return pd.DataFrame(columns=columns)
+    identity = [*GROUP_COLUMNS, "forecast_origin", "experiment_seed", "zone_id", "window_start", "window_end"]
+    peers = frame.groupby(identity, dropna=False)
+    paired = (peers["agent_ablation"].transform("nunique") == len(groups)) & (
+        peers["agent_ablation"].transform("size") == len(groups)
+    )
+    rows = []
+    for key, arm in frame.groupby(ABLATION_COLUMNS, dropna=False, sort=False):
+        data = arm.loc[paired.loc[arm.index]]
+        initial = data["load_stress_level"].eq(MEDIUM_STRESS)
+        final = data["control_success"].eq(True)
+        recovered = int((~initial & final).sum())
+        lost = int((initial & ~final).sum())
+        eligible = int((~initial).sum())
+        rows.append({
+            **dict(zip(ABLATION_COLUMNS, key)), "matched_windows": len(data),
+            "excluded_unpaired_windows": len(arm) - len(data),
+            "initial_medium": int(initial.sum()), "final_medium": int(final.sum()),
+            "recovered": recovered, "lost": lost, "net_gain": recovered - lost,
+            "recovery_rate_pct": 100 * recovered / eligible if eligible else None,
+            "final_medium_rate_pct": 100 * final.sum() / len(data) if len(data) else None,
+        })
+    return pd.DataFrame(rows, columns=columns)
 
 
 def _read_run_table(path: Path, metadata: dict[str, Any]) -> pd.DataFrame:
@@ -80,7 +117,7 @@ def _read_run_table(path: Path, metadata: dict[str, Any]) -> pd.DataFrame:
 def _numeric_summary(frame: pd.DataFrame, metrics: list[str]) -> pd.DataFrame:
     if frame.empty:
         return pd.DataFrame(columns=SUMMARY_COLUMNS)
-    groups = [column for column in GROUP_COLUMNS if column in frame.columns]
+    groups = [column for column in ABLATION_COLUMNS if column in frame.columns]
     rows = []
     grouped = frame.groupby(groups, dropna=False) if groups else [((), frame)]
     for key, group in grouped:
@@ -119,5 +156,5 @@ def _decision_summary(prices: pd.DataFrame, rationales: pd.DataFrame) -> pd.Data
     if not parts:
         return pd.DataFrame(columns=[*GROUP_COLUMNS, "metric_family", *STAT_COLUMNS])
     result = pd.concat(parts, ignore_index=True)
-    keys = [key for key in GROUP_COLUMNS if key in result.columns]
+    keys = [key for key in ABLATION_COLUMNS if key in result.columns]
     return result.sort_values([*keys, "metric_family", "metric"])

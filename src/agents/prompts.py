@@ -102,7 +102,8 @@ def _context_prompt(
 ) -> str:
     return (
         COMMON_TASK + "\n\nContext:\n" + context_json(context)
-        + "".join(_json_section(label, value) for label, value in reports)
+        + "".join(_json_section(label, value) for label, value in reports
+                  if value or label not in {"Grid report", "Behaviour report"})
         + "\n\nTask:\n" + instructions
     )
 
@@ -168,8 +169,8 @@ Return JSON: reasoning_summary, demand_drivers, elasticity_factor, window_elasti
 {BEHAVIOR_OUTPUT}"""
 
 ECONOMIST_ROLE = (
-    "Phase C / Market Economist. Choose a complete schedule using Grid priorities and "
-    "Behaviour sensitivity, checked against Context."
+    "Phase C / Market Economist. Choose a complete schedule from Context. Use only the "
+    "advisory reports supplied, if any. Do not invent missing reports or elasticity estimates."
 )
 SINGLE_AGENT_ROLE = (
     "Single pricing agent. Identify reachable Medium entries and protect current Medium windows. "

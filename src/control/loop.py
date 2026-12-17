@@ -157,6 +157,7 @@ async def run_control_loop(
     price_change_reference: Any,
     forecast_parameters: dict[str, Any],
     scenario_artifacts: dict[str, NativeForecasterArtifact],
+    agent_ablation: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run at most three forecast-validated price proposals."""
 
@@ -190,6 +191,7 @@ async def run_control_loop(
             break
         revisions = await revise_control_reports(
             jobs, client=client, temperature=temperature, heuristic_source=heuristic_source, agent_mode=agent_mode,
+            agent_ablation=agent_ablation,
         )
         revised = {str(report["zone_id"]): (report, keys) for report, keys in revisions}
         for zone, state in zones.items():
@@ -247,6 +249,7 @@ async def revise_control_reports(
     temperature: float,
     heuristic_source: str,
     agent_mode: str,
+    agent_ablation: str | None = None,
 ) -> list[tuple[Report, WindowKeys]]:
     async def revise(
         context: dict[str, Any],
@@ -264,6 +267,7 @@ async def revise_control_reports(
                 temperature=temperature,
                 heuristic_source=heuristic_source,
                 chain_mode=agent_chain_mode(agent_mode),
+                agent_ablation=agent_ablation,
             )
         else:
             revision = await retry_zone_prices(

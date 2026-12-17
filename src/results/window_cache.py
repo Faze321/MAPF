@@ -58,6 +58,9 @@ def partition_precomputed_contexts(
         return [], list(contexts), {}
 
     candidates = frame.copy()
+    if "agent_ablation" in candidates:
+        # Ordinary runs must never replay a partial role chain as a full-agent decision.
+        candidates = candidates[candidates["agent_ablation"].fillna("") == ""]
     if "backend" in candidates:
         model_values = candidates["backend"].fillna("").astype(str).str.strip()
         model_matches = model_values.map(
@@ -325,6 +328,7 @@ def write_window_load_price_cache(
     *,
     backend: str | None = None,
     agent_mode: str | None = None,
+    agent_ablation: str | None = None,
 ) -> None:
     rows: list[dict[str, Any]] = []
     for report in reports:
@@ -420,4 +424,7 @@ def write_window_load_price_cache(
                     "price_rationale": window.get("price_rationale"),
                 }
             )
-    pd.DataFrame(rows, columns=WINDOW_LOAD_PRICE_CACHE_COLUMNS).to_csv(cache_csv, index=False)
+    frame = pd.DataFrame(rows, columns=WINDOW_LOAD_PRICE_CACHE_COLUMNS)
+    if agent_ablation:
+        frame["agent_ablation"] = agent_ablation
+    frame.to_csv(cache_csv, index=False)

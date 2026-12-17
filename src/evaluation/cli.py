@@ -173,9 +173,13 @@ def evaluate_agent(
                 (w["first_success"], w["final_success"]) for w in windows
             ]),
         })
+    mode = control_result.get("agent_mode")
+    group = control_result.get("agent_ablation")
     analysis = {
         "backend": control_result.get("backend"),
-        "agent_mode": control_result.get("agent_mode"),
+        # Comparisons, window and usage tables all use agent_mode as their method identity.
+        "agent_mode": f"{mode}__{group}" if group else mode,
+        **({"agent_ablation": group} if group else {}),
         "forecast_origin": control_result.get("forecast_origin"),
         "first_success": _all_success([z["first_success"] for z in zones]),
         "final_success": _status(control_result.get("status")),
@@ -390,7 +394,8 @@ def _evaluate_inputs(inputs: Mapping[str, Path | str], *, analyzer: AgentAnalyze
                         continue
                     raise ValueError(f"Cannot evaluate {path}: {exc}") from exc
                 meta = {"batch": label, **dataset_metadata((context or {}).get("manifest", {}), raw),
-                        "backend": raw.get("backend"), "agent_mode": raw.get("agent_mode"),
+                        "backend": raw.get("backend"), "agent_mode": analysis["agent_mode"],
+                        **({"agent_ablation": raw["agent_ablation"]} if raw.get("agent_ablation") else {}),
                         "forecast_origin": timestamp(raw.get("forecast_origin")),
                         "run_id": f"{label}/{path.relative_to(root)}" if multiple else str(path.relative_to(root))}
                 analysis.update(meta)

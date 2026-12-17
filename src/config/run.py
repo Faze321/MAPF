@@ -5,7 +5,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from src.config.agent import normalize_agent_mode, normalize_agent_mode_list
+from src.config.agent import ABLATION_MODE, normalize_agent_ablation, normalize_agent_mode, normalize_agent_mode_list
 from src.config.training import FORECAST_BACKENDS, RETIRED_LORA_SWITCHES, TRAINING_PARAMETER_NAMES
 from src.config.values import (
     dataset_path_key,
@@ -138,6 +138,7 @@ class RunConfig:
     experiment_seeds: list[int] | None = None
     agent_mode: str = "multi_agent_economist_retry"
     agent_modes: list[str] | None = None
+    agent_ablation: list[str] | None = None
     diurnal_blend_alphas: list[float] | None = None
     timesfm_diurnal_blend_alphas: list[float] | None = None
     timesfm_lora_diurnal_blend_alphas: list[float] | None = None
@@ -182,6 +183,7 @@ class RunConfig:
         forecast_models = normalize_forecast_model_list(settings.get("forecast_models"))
         experiment_seeds = normalize_int_list(settings.get("experiment_seeds"))
         agent_modes = normalize_agent_mode_list(settings.get("agent_modes"))
+        agent_ablation = normalize_agent_ablation(settings.get("agent_ablation"))
         diurnal_blend_alphas = normalize_float_list(settings.get("diurnal_blend_alphas"))
         defaults = cls()
         numeric_settings = {}
@@ -241,8 +243,10 @@ class RunConfig:
             forecast_start_count=positive_integer(settings.get("forecast_start_count", 1), "run.forecast_start_count"),
             forecast_models=forecast_models,
             experiment_seeds=experiment_seeds,
-            agent_mode=normalize_agent_mode(optional_str(settings.get("agent_mode"))),
+            agent_mode=normalize_agent_mode(optional_str(settings.get("agent_mode")) or
+                                            (ABLATION_MODE if agent_ablation else None)),
             agent_modes=agent_modes,
+            agent_ablation=agent_ablation,
             diurnal_blend_alphas=diurnal_blend_alphas,
             **{name: normalize_float_list(settings.get(name)) for name in BACKEND_BLEND_PARAMETER_NAMES},
             timesfm_repo=optional_str(settings.get("timesfm_repo"))

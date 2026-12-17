@@ -366,3 +366,20 @@ def agent_chain_mode(agent_mode: str) -> str:
 
 def normalize_agent_mode_list(value: Any) -> list[str] | None:
     return normalize_typed_list(value, normalize_agent_mode)
+
+
+ABLATION_MODE = "multi_agent_full_retry"
+ABLATION_ROLES = {
+    "economist_only": ("economist",),
+    "grid_economist": ("grid", "economist"),
+    "behavior_economist": ("behavior", "economist"),
+    "full": ("grid", "behavior", "economist"),
+}
+
+
+def normalize_agent_ablation(value: Any) -> list[str] | None:
+    groups = normalize_typed_list(value, str.lower)
+    for group in groups or []:
+        if group not in ABLATION_ROLES:
+            raise ValueError(f"Unknown run.agent_ablation {group!r}; choose from {', '.join(ABLATION_ROLES)}")
+    return groups

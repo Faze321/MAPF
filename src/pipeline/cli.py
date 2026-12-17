@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from src.config.agent import normalize_agent_mode, normalize_agent_mode_list
+from src.config.agent import normalize_agent_ablation, normalize_agent_mode, normalize_agent_mode_list
 from src.config.app import AppConfig
 from src.config.run import (
     BACKEND_BLEND_PARAMETER_NAMES,
@@ -201,6 +201,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="One or more supported control-loop agent modes.",
     )
     parser.add_argument(
+        "--agent-ablation", nargs="*", default=None,
+        help="Role groups for multi_agent_full_retry: economist_only, grid_economist, behavior_economist, full.",
+    )
+    parser.add_argument(
         "--diurnal-blend-alphas",
         nargs="+",
         default=None,
@@ -331,6 +335,9 @@ def _run_forecasts(
     mode = normalize_agent_mode(args.agent_mode) if args.agent_mode else None
     modes = normalize_agent_mode_list(args.agent_modes) or ([mode] if mode else run.agent_modes)
     common["agent_mode"] = mode or (modes[0] if modes and len(modes) == 1 else run.agent_mode)
+    ablations = run.agent_ablation if args.agent_ablation is None else normalize_agent_ablation(args.agent_ablation)
+    if run.pipeline_stage == "forecaster":
+        ablations = None
     alphas = normalize_float_list(args.diurnal_blend_alphas)
     if alphas is None:
         alphas = run.diurnal_blend_alphas
@@ -340,9 +347,11 @@ def _run_forecasts(
     }
     first_blends = resolve_backend_blend_alphas(models[0], alphas, overrides)
     explicit_bundle = run.pipeline_stage == "agent" and run.forecaster_output_dir
+    if explicit_bundle and ablations:
+        raise ValueError("For run.agent_ablation keep forecaster_output_dir null to use the shared matrix forecast.")
     use_matrix = not explicit_bundle and (
         len(starts) > 1 or len(models) > 1 or len(seeds or []) > 1 or len(modes or []) > 1
-        or len(first_blends) > 1 or bool(run.experiment_name)
+        or len(first_blends) > 1 or bool(run.experiment_name) or bool(ablations)
         or run.experiment_zone_selection == "random" or bool(run.experiment_zone_counts)
         or args.experiment_zone_count is not None or (not starts and run.forecast_start_count > 1)
     )
@@ -355,7 +364,7 @@ def _run_forecasts(
         **common, **overrides, experiment_name=experiment, max_dataset_errors=run.max_dataset_errors,
         experiment_zone_selection=run.experiment_zone_selection, experiment_zone_seed=run.experiment_zone_seed,
         forecast_starts=starts or _automatic_starts(run, common), forecast_models=models,
-        experiment_seeds=seeds, agent_modes=modes, diurnal_blend_alphas=alphas,
+        experiment_seeds=seeds, agent_modes=modes, agent_ablation=ablations, diurnal_blend_alphas=alphas,
     )
 
 

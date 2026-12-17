@@ -22,6 +22,7 @@ from src.agents.rules import (
     merge_grid_fallback,
 )
 from src.agents.usage import summarize_agent_call_usage
+from src.config.agent import ABLATION_ROLES
 
 
 async def run_zone_chain(
@@ -31,14 +32,18 @@ async def run_zone_chain(
     temperature: float = 0.2,
     heuristic_source: str = "dry-run",
     chain_mode: str = "multi_agent",
+    agent_ablation: str | None = None,
 ) -> dict[str, Any]:
+    if agent_ablation and chain_mode != "multi_agent":
+        raise ValueError("Role ablation requires the sequential multi-agent chain")
+    roles = ABLATION_ROLES[agent_ablation or "full"]
     if client is None:
         if chain_mode == "multi_agent_discussion":
             return heuristic_discussion_zone_chain(
                 context,
                 source=f"{heuristic_source}_multi_agent_discussion_3rounds",
             )
-        return heuristic_zone_chain(context, source=heuristic_source)
+        return heuristic_zone_chain(context, source=heuristic_source, roles=roles)
 
     if chain_mode == "single_agent":
         return await run_single_agent_zone_chain(
@@ -53,30 +58,23 @@ async def run_zone_chain(
             temperature=temperature,
         )
 
-    grid_result = await complete_agent_json(
-        client,
-        grid_prompt(context),
-        context=context,
-        temperature=temperature,
-        stage="agent.grid",
-        agent="Grid Analyst",
-    )
-    grid = merge_grid_fallback(
-        grid_result.content,
-        context,
-    )
-    behavior_result = await complete_agent_json(
-        client,
-        behavior_prompt(context, grid),
-        context=context,
-        temperature=temperature,
-        stage="agent.behavior",
-        agent="Behavioural Agent",
-    )
-    behavior = merge_behavior_fallback(
-        behavior_result.content,
-        context,
-    )
+    # Omitted roles contribute neither a substitute report nor a usage record.
+    grid, behavior = {}, {}
+    agent_call_usage = []
+    if "grid" in roles:
+        grid_result = await complete_agent_json(
+            client, grid_prompt(context), context=context, temperature=temperature,
+            stage="agent.grid", agent="Grid Analyst",
+        )
+        grid = merge_grid_fallback(grid_result.content, context)
+        agent_call_usage.append(grid_result.usage)
+    if "behavior" in roles:
+        behavior_result = await complete_agent_json(
+            client, behavior_prompt(context, grid), context=context, temperature=temperature,
+            stage="agent.behavior", agent="Behavioural Agent",
+        )
+        behavior = merge_behavior_fallback(behavior_result.content, context)
+        agent_call_usage.append(behavior_result.usage)
     economist_report, economist_call_usage = await complete_validated_economist_report(
         client,
         context,
@@ -89,7 +87,7 @@ async def run_zone_chain(
         economist_report,
         context,
     )
-    agent_call_usage = [grid_result.usage, behavior_result.usage, *economist_call_usage]
+    agent_call_usage.extend(economist_call_usage)
     return combine_reports(
         context,
         grid,
@@ -159,6 +157,7 @@ async def run_all_zone_chains(
     temperature: float = 0.2,
     heuristic_source: str = "dry-run",
     chain_mode: str = "multi_agent",
+    agent_ablation: str | None = None,
 ) -> list[dict[str, Any]]:
     tasks = [
         run_zone_chain(
@@ -167,6 +166,7 @@ async def run_all_zone_chains(
             temperature=temperature,
             heuristic_source=heuristic_source,
             chain_mode=chain_mode,
+            agent_ablation=agent_ablation,
         )
         for context in contexts
     ]
@@ -255,8 +255,9 @@ def heuristic_zone_chain(
     context: dict[str, Any],
     *,
     source: str = "dry-run",
+    roles: tuple[str, ...] = ABLATION_ROLES["full"],
 ) -> dict[str, Any]:
-    grid = heuristic_grid(context)
-    behavior = heuristic_behavior(context)
-    economist = heuristic_economist(context, grid)
+    grid = heuristic_grid(context) if "grid" in roles else {}
+    behavior = heuristic_behavior(context) if "behavior" in roles else {}
+    economist = heuristic_economist(context, grid or context)
     return combine_reports(context, grid, behavior, economist, source=source)

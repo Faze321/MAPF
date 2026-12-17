@@ -9,7 +9,7 @@ from typing import Any
 
 import pandas as pd
 
-from src.config.agent import normalize_agent_mode
+from src.config.agent import ABLATION_MODE, normalize_agent_ablation, normalize_agent_mode
 from src.config.run import (
     BACKEND_BLEND_PARAMETER_NAMES,
     BACKEND_PARAMETER_NAMES,
@@ -46,6 +46,7 @@ def run_experiment_matrix(
     experiment_zone_seed: int = 42,
     experiment_seeds: Iterable[int] | None = None,
     agent_modes: Iterable[str] | None = None,
+    agent_ablation: list[str] | None = None,
     diurnal_blend_alphas: Iterable[float] | None = None,
     experiment_name: str | None = None,
     max_dataset_errors: int = RunConfig.max_dataset_errors,
@@ -74,10 +75,17 @@ def run_experiment_matrix(
     effective_days = validation_bias_days(validation_bias, validation_days)
     starts = normalize_forecast_starts(forecast_starts)
     seeds = normalize_experiment_seeds(experiment_seeds)
+    ablations = normalize_agent_ablation(agent_ablation) if matrix_stage != "forecaster" else None
     modes = normalize_agent_modes(
         agent_modes,
-        pipeline_kwargs.get("agent_mode", "multi_agent_economist_retry"),
+        pipeline_kwargs.get("agent_mode", ABLATION_MODE if ablations else RunConfig.agent_mode),
     )
+    if ablations:
+        if modes != [ABLATION_MODE]:
+            raise ValueError(f"run.agent_ablation requires agent_modes: [{ABLATION_MODE}]")
+        for key in ("agent_output_dir", "forecaster_output_dir", "precomputed_window_data"):
+            if pipeline_kwargs.get(key):
+                raise ValueError(f"Keep {key} null for run.agent_ablation; groups must share only the forecast.")
     if matrix_stage == "forecaster":
         modes = modes[:1]
     global_blend_alphas = normalize_blend_alphas(diurnal_blend_alphas)
@@ -95,12 +103,12 @@ def run_experiment_matrix(
     output_dir.mkdir(parents=True, exist_ok=True)
     cases = _experiment_cases(
         output_dir, starts, model_blend_alphas, seeds, modes,
-        validation_bias=validation_bias, validation_days=validation_days,
+        validation_bias=validation_bias, validation_days=validation_days, ablations=ablations,
     )
     return _run_cases(
         cases, output_dir, experiment_name=normalize_experiment_name(experiment_name, default="experiment"),
         stage=matrix_stage, options=options, selection_artifacts=artifacts, max_errors=max_dataset_errors,
-        effective_days=effective_days,
+        effective_days=effective_days, ablations=ablations,
     )
 
 
@@ -207,6 +215,11 @@ class ExperimentCase:
     base_dir: Path
     run_dir: Path
     shared_dir: Path
+    ablation: str | None = None
+
+    @property
+    def result_dir(self) -> Path:
+        return self.run_dir / f"ablation_{self.ablation}" if self.ablation else self.run_dir
 
     def parameters(self, options: dict[str, Any], *, agent_only: bool, first: bool) -> dict[str, Any]:
         params = dict(
@@ -220,13 +233,15 @@ class ExperimentCase:
                     local if (local / "forecaster_manifest.json").is_file() else self.shared_dir / "forecaster"
                 )
             if not params.get("agent_output_dir"):
-                params["agent_output_dir"] = self.run_dir / "agent"
+                params["agent_output_dir"] = self.result_dir / "agent"
+        if self.ablation:
+            params["agent_ablation"] = self.ablation
         return params
 
 
 def _experiment_cases(
     directory: Path, starts: list[str], blends: dict[str, list[float]], seeds: list[int | None],
-    modes: list[str], *, validation_bias: bool, validation_days: int,
+    modes: list[str], *, validation_bias: bool, validation_days: int, ablations: list[str] | None = None,
 ) -> Iterator[ExperimentCase]:
     for origin, backend, seed, mode in product(starts, blends, seeds, modes):
         shared = directory / forecast_start_slug(origin)
@@ -237,35 +252,49 @@ def _experiment_cases(
             run_dir = forecast_output_dir(
                 base, backend, blend, validation_bias=validation_bias, validation_days=validation_days,
             )
-            yield ExperimentCase(origin, backend, seed, mode, blend, base, run_dir, shared / run_dir.relative_to(base))
+            for group in ablations or [None]:
+                yield ExperimentCase(origin, backend, seed, mode, blend, base, run_dir,
+                                     shared / run_dir.relative_to(base), group)
 
 
 def _run_cases(
     cases: Iterable[ExperimentCase], directory: Path, *, experiment_name: str, stage: str,
     options: dict[str, Any], selection_artifacts: dict[str, Path], max_errors: int, effective_days: int,
+    ablations: list[str] | None,
 ) -> dict[str, Path]:
     runs_path = directory / "experiment_runs.csv"
-    tables = ExperimentTables(directory, include_price_ranges=stage in {"agent", "full"})
+    tables = ExperimentTables(directory, include_price_ranges=stage in {"agent", "full"}, ablations=ablations)
     records = []
     errors = 0
     zones = options["zone_ids"]
     bias = options.get("validation_bias", False)
+    prepared_forecast = None
     for index, case in enumerate(cases, start=1):
         metadata = {
             "forecast_origin": case.origin, "backend": case.backend, "experiment_seed": case.seed,
             "agent_mode": case.mode, "validation_bias": bias, "validation_days": effective_days,
             "diurnal_blend_alpha": case.blend,
+            **({"agent_ablation": case.ablation} if case.ablation else {}),
         }
         record = {
             "experiment_name": experiment_name, **metadata, "zone_count": len(zones), "zone_ids": ",".join(zones),
             "zone_eligibility_cache": str(selection_artifacts.get("zone_eligibility_json", "")),
-            "run_output_dir": str(case.run_dir), "status": "running", "error": "", "error_code": "",
+            "run_output_dir": str(case.result_dir), "status": "running", "error": "", "error_code": "",
             "error_stage": "", "error_zone_id": "", "error_agent": "", "error_type": "",
             "error_message": "", "traceback_file": "", "completed_at": "", "dataset_error_count": errors,
         }
         try:
-            outputs = run_pipeline(**case.parameters(options, agent_only=stage == "agent", first=index == 1))
-            tables.collect(outputs, {**metadata, "run_output_dir": str(case.run_dir)})
+            # All role groups replay the same frozen forecast, never a sibling's price decisions.
+            if case.ablation and stage == "full" and prepared_forecast != case.run_dir:
+                forecast = case.parameters(options, agent_only=False, first=index == 1)
+                forecast.pop("agent_ablation")
+                run_pipeline(**dict(forecast, pipeline_stage="forecaster"))
+                prepared_forecast = case.run_dir
+            params = case.parameters(options, agent_only=stage == "agent" or bool(case.ablation), first=index == 1)
+            if case.ablation:
+                params.update(pipeline_stage="agent", force_cache=stage == "agent" and params["force_cache"])
+            outputs = run_pipeline(**params)
+            tables.collect(outputs, {**metadata, "run_output_dir": record["run_output_dir"]})
             record.update(status="success", completed_at=pd.Timestamp.now().isoformat())
         except Exception as exc:
             errors += 1

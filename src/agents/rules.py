@@ -172,7 +172,7 @@ def merge_behavior_fallback(report: dict[str, Any], context: dict[str, Any]) -> 
 
 
 def merge_economist_fallback(report: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
-    fallback = heuristic_economist(context, heuristic_grid(context))
+    fallback = heuristic_economist(context, context)
     merged = {**fallback, **{key: value for key, value in report.items() if value not in (None, "")}}
     if not isinstance(report.get("price_change_windows_3h"), list):
         merged["price_change_windows_3h"] = []

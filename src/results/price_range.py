@@ -25,6 +25,8 @@ def write_price_range_tables(directory: Path, final_rows: list[dict[str, Any]], 
     columns = ["backend", "agent_mode", "zone_id", "window_start", "window_end", "selected_attempt",
                "mean_energy_price", "suggested_price_shift_pct", "proposed_energy_price", *PRICE_RANGE_FIELDS,
                "price_conditioned_baseline_load_kwh", "price_conditioned_load_stress_level"]
+    if final_rows and "agent_ablation" in final_rows[0]:
+        columns.insert(2, "agent_ablation")
     rows = pd.DataFrame((w for w in final_rows if w.get("price_range_status") in OUTSIDE_PRICE_RANGE),
                         columns=columns)
     rows.insert(0, "forecast_origin", forecast_origin)

@@ -7,7 +7,7 @@ from typing import Any
 
 import pandas as pd
 
-from src.config.agent import normalize_agent_mode
+from src.config.agent import ABLATION_MODE, ABLATION_ROLES, normalize_agent_mode
 from src.config.run import VALIDATION_BIAS_DAYS, normalize_pipeline_stage, normalize_zone_selection
 from src.config.training import TrainingConfig
 from src.config.values import normalize_forecast_model_name
@@ -108,6 +108,7 @@ def run_pipeline(
     zone_ids: str | Iterable[str] | None = None,
     experiment_zone_count: int = 12,
     agent_mode: str = "multi_agent_economist_retry",
+    agent_ablation: str | None = None,
     backend: str = "timesfm",
     diurnal_blend_alpha: float = 0.0,
     timesfm_repo: str = "google/timesfm-2.5-200m-pytorch",
@@ -145,6 +146,11 @@ def run_pipeline(
                                   history_days=history_days, horizon_days=horizon_days,
                                   force_train=force_train, force_cache=force_cache, cache_dir=cache_dir)
     agent_mode = normalize_agent_mode(agent_mode)
+    if agent_ablation is not None:
+        if agent_ablation not in ABLATION_ROLES or agent_mode != ABLATION_MODE:
+            raise ValueError(f"Invalid agent_ablation {agent_ablation!r} for {agent_mode}")
+        if precomputed_window_data:
+            raise ValueError("Role ablation cannot reuse precomputed_window_data")
     output_dir.mkdir(parents=True, exist_ok=True)
     dataset_spec = dataset_spec or DatasetSpec(
         path=data_dir,
@@ -226,11 +232,14 @@ def run_pipeline(
     if pipeline_stage == "forecaster":
         return bundle.outputs
 
+    agent_root = bundle.output_dir.parent
+    if agent_ablation:
+        agent_root /= f"ablation_{agent_ablation}"
     return AgentStage(
         bundle=bundle, data=data, thresholds=thresholds,
-        output_dir=Path(agent_output_dir) if agent_output_dir else bundle.output_dir.parent / "agent",
+        output_dir=Path(agent_output_dir) if agent_output_dir else agent_root / "agent",
         config_path=config_path, model=model, agent_mode=agent_mode, temperature=temperature,
-        dry_run=dry_run, precomputed_window_data=precomputed_window_data,
+        dry_run=dry_run, precomputed_window_data=precomputed_window_data, agent_ablation=agent_ablation,
     ).run()
 
 

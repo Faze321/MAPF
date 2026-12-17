@@ -74,6 +74,9 @@ def write_agent_outputs(
     trace = pd.DataFrame(trace_reports)
     trace = trace[[col for col in TRACE_COLUMNS if col in trace.columns]]
     trace = trace.rename(columns=TRACE_OUTPUT_RENAMES)
+    group = (manifest or {}).get("agent_ablation")
+    if group:
+        trace.insert(0, "agent_ablation", group)
     trace.to_csv(trace_csv, index=False)
     trace_json.write_text(json.dumps(trace_reports, indent=2, ensure_ascii=False), encoding="utf-8")
     trace_md.write_text(markdown_table(trace), encoding="utf-8")
@@ -83,6 +86,7 @@ def write_agent_outputs(
         trace_reports,
         backend=backend,
         agent_mode=agent_mode,
+        agent_ablation=group,
     )
     write_explainability_review_outputs(
         explainability_rubric_md,
@@ -364,6 +368,12 @@ def write_control_outputs(
         for round_usage in global_round_usage
     ]
     global_status = "success" if zones and all(z["status"] == "success" for z in zones) else "fail"
+    ablation = {key: metadata[key] for key in ("agent_ablation", "agent_roles") if key in metadata}
+    tag = {"agent_ablation": metadata["agent_ablation"]} if metadata.get("agent_ablation") else {}
+    if tag:
+        for rows in (final_rows, attempt_rows, step_token_rows, global_usage_rows, zone_usage_rows):
+            for row in rows:
+                row.update(tag)
     payload = {
         "schema_version": CONTROL_RESULT_SCHEMA_VERSION,
         "load_policy_id": LOAD_POLICY_ID,
@@ -373,6 +383,7 @@ def write_control_outputs(
         **{key: metadata[key] for key in ("validation_bias", "validation_days") if key in metadata},
         "backend": backend,
         "agent_mode": agent_mode,
+        **ablation,
         "dataset_fingerprint": metadata.get("dataset_fingerprint"),
         "cache_keys": metadata.get("cache_keys") or {},
         "feature_manifest": metadata.get("feature_manifest") or {},
@@ -394,17 +405,18 @@ def write_control_outputs(
     pd.DataFrame(attempt_rows).to_csv(attempt_trace_csv, index=False)
     pd.DataFrame(
         [*global_usage_rows, *zone_usage_rows],
-        columns=AGENT_ATTEMPT_USAGE_COLUMNS,
+        columns=[*AGENT_ATTEMPT_USAGE_COLUMNS, *tag],
     ).to_csv(agent_attempt_usage_csv, index=False)
     pd.DataFrame(
         step_token_rows,
-        columns=AGENT_STEP_TOKEN_USAGE_COLUMNS,
+        columns=[*AGENT_STEP_TOKEN_USAGE_COLUMNS, *tag],
     ).to_csv(agent_step_token_usage_csv, index=False)
     pd.DataFrame(
         [
             {
                 "backend": backend,
                 "agent_mode": agent_mode,
+                **tag,
                 "status": global_status,
                 "zone_count": len(zones),
                 "successful_zone_count": sum(z["status"] == "success" for z in zones),

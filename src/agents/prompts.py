@@ -4,7 +4,8 @@ import json
 from textwrap import dedent
 from typing import Any
 
-from src.control.policy import STRESS_GUIDE
+from src.control.numbers import optional_float
+from src.control.policy import MEDIUM_STRESS, STRESS_GUIDE, STRESS_LEVELS, medium_gap_kwh
 
 
 SYSTEM_MESSAGE = (
@@ -12,29 +13,9 @@ SYSTEM_MESSAGE = (
     "Return valid JSON only, with no markdown. Provide structured reasoning summaries, not hidden chain-of-thought."
 )
 
-AGENT_CONTEXT_KEYS = {
-    "category",
-    "zone_id",
-    "selection_reason",
-    "history_start",
-    "history_end",
-    "validation_start",
-    "validation_end",
-    "forecast_origin",
-    "forecast_end",
-    "forecast_horizon_days",
-    "forecast_horizon_hours",
-    "backend",
-    "forecast_total_kwh",
-    "forecast_peak_kwh",
-    "predicted_change_pct",
-    "capacity_kw_proxy",
-    "peak_capacity_ratio",
-    "grid_stress_level",
-    "grid_stress_basis",
-    "grid_stress_load_kwh",
-    "grid_stress_load_range_position_pct",
-    "grid_stress_window_hours",
+# Shared fields must precede role-specific detail for prefix reuse. Only move
+# zone constants out of a window when the top-level value is identical.
+ZONE_CONSTANTS = (
     "historical_min_load_3h_kwh",
     "historical_max_load_3h_kwh",
     "historical_load_range_3h_kwh",
@@ -47,6 +28,25 @@ AGENT_CONTEXT_KEYS = {
     "load_3h_medium_high_threshold_kwh",
     "load_3h_high_extremely_high_threshold_kwh",
     "zone_mean_energy_price",
+)
+SHARED_KEYS = (
+    *ZONE_CONSTANTS,
+    "forecast_horizon_days", "forecast_horizon_hours", "forecast_origin", "forecast_end",
+    "zone_id", "category", "capacity_kw_proxy",
+    "pricing_windows_3h", "forecast_total_kwh", "forecast_peak_kwh", "predicted_change_pct",
+    "grid_stress_level", "grid_stress_load_range_position_pct", "hourly_averages",
+)
+ANALYST_KEYS = (
+    "selection_reason",
+    "history_start",
+    "history_end",
+    "validation_start",
+    "validation_end",
+    "backend",
+    "peak_capacity_ratio",
+    "grid_stress_basis",
+    "grid_stress_load_kwh",
+    "grid_stress_window_hours",
     "price",
     "weather",
     "occupancy",
@@ -54,12 +54,8 @@ AGENT_CONTEXT_KEYS = {
     "daily_history_kwh",
     "daily_forecast_kwh",
     "hourly_shape",
-    "hourly_averages",
     "hourly_forecast",
-    "pricing_windows_3h",
-    "retry_feedback",
-    "instructions",
-}
+)
 
 
 def prompt_json(value: Any) -> str:
@@ -68,17 +64,35 @@ def prompt_json(value: Any) -> str:
 
 
 def context_json(context: dict[str, Any]) -> str:
-    """Keep changing retry feedback last without changing its context field path."""
-    stable = {key: value for key, value in context.items() if key != "retry_feedback"}
-    serialized = prompt_json(stable)
-    if "retry_feedback" not in context:
-        return serialized
-    separator = "," if stable else ""
-    return serialized[:-1] + separator + '"retry_feedback":' + prompt_json(context["retry_feedback"]) + "}"
+    """Order shared data first, analyst-only data next and trial feedback last."""
+    keys = [key for key in SHARED_KEYS if key in context]
+    keys.extend(sorted(context.keys() - SHARED_KEYS - {"retry_feedback"}))
+    if "retry_feedback" in context:
+        keys.append("retry_feedback")
+    return "{" + ",".join(prompt_json(key) + ":" + prompt_json(context[key]) for key in keys) + "}"
 
 
 def _json_section(label: str, value: Any) -> str:
     return f"\n\n{label}:\n{prompt_json(value)}"
+
+
+COMMON_TASK = dedent(f"""\
+    Objective for the whole price schedule, in strict priority order:
+    1. Maximize the number of 3-hour windows in Medium. Only Medium succeeds.
+    2. On a tie, minimize the sum of remaining gaps to Medium in kWh.
+    3. On a further tie, minimize the sum of absolute hourly price shifts in percent.
+    An exact tie keeps the accepted schedule. Revenue is not an objective.
+
+    Use each window's load_stress_level, not the zone peak. {STRESS_GUIDE}
+    sum_predicted_kwh is the current forecast for that window. Do not predict it again.
+    required_load_change_kwh and required_load_change_pct are signed LOAD changes to the nearest band edge, NOT price shifts.
+    Positive means raise demand; negative means lower it. The lower edge qualifies, the upper edge does not.
+    At the upper edge even a zero gap requires a decrease. Aim just inside the band.
+    Zone thresholds apply to every window unless overridden. Null means unavailable, not zero.
+    Occupancy is estimated from history. "User-selected" is a selection method, NOT a location or user type.
+    Use only supplied evidence. No future actuals, evaluation labels, invented events or assumed site identities.
+    Context is authoritative; reports are advice. Follow the final Task and return only its JSON fields.
+""").strip()
 
 
 def _context_prompt(
@@ -86,106 +100,111 @@ def _context_prompt(
     context: dict[str, Any],
     *reports: tuple[str, Any],
 ) -> str:
-    # Static instructions, reusable forecast context, then changing Agent reports.
     return (
-        instructions + "\nHourly and window occupancy are historical estimates. "
-        "Null fields are unavailable. Use only observed or estimated values supplied.\n\nContext:\n" + context_json(context)
+        COMMON_TASK + "\n\nContext:\n" + context_json(context)
         + "".join(_json_section(label, value) for label, value in reports)
+        + "\n\nTask:\n" + instructions
     )
 
 
-QUOTE_POLICY = (
-    "Only Medium is successful. Reduce energy prices for Low or Extremely Low; "
-    "consider a deeper cut for Extremely Low. Prefer hold for Medium; increase for High "
-    "or Extremely High, considering a larger increase for Extremely High. When retry_feedback is present, "
-    "revise only its windows: copy accepted_shift_pct unchanged for every other window. "
-    "Rejected shifts and loads describe discarded trials, not the starting schedule. "
-    "For the first price proposal, choose the size from the window's load gap, demand drivers "
-    "and estimated elasticity; explain your choice. On a retry, allow_larger_step refers only "
-    "to the last two tested forecasts for that window (R0/R1 for R2, R1/R2 for R3). "
-    "When true, consider a bolder corrective shift than previously tested; on R3 you may go "
-    "further still. When false, reassess the remaining gap and response without escalating "
-    "just because it is a later round. Do not blindly extend a shift that moved load the wrong way. "
-    "These are price proposal rounds, not discussion turns or JSON repairs. "
-    "Use only a finite percentage >= -100 relative to the ORIGINAL "
-    "hourly energy prices of this window, never relative to a previous quote or the zone mean. "
-    "Zero preserves all original hours. Do not quote absolute prices. Service price is fixed. "
-    + STRESS_GUIDE
+QUOTE_POLICY = dedent("""\
+    Price only energy. Service price is fixed. Each shift is a finite number >= -100 relative
+    to ORIGINAL hourly energy prices, never compounded. Zero restores the original curve.
+    Quote percentages only, never absolute prices. A negative shift is a discount.
+    For Low / Extremely Low reduce price to attract demand;
+    for High / Extremely High raise price to reduce demand. Size each move using its gap,
+    price sensitivity and service-price share. Larger gaps may need larger moves.
+    Prioritize feasible entries into Medium. Justify any hold outside Medium or contrary move.
+""").strip()
+
+RETRY_POLICY = dedent("""\
+    Start from accepted_shift_pct, not the last discarded trial. In pricing_windows_3h,
+    mean_energy_price is original; accepted_mean_energy_price is current.
+    Change only windows in retry_feedback. Keep every non-failed window's previous price unchanged:
+    copy accepted_shift_pct exactly, even when nonzero.
+    trial_history contains model forecasts under whole schedules, not causal elasticities.
+    accepted_attempt identifies the active schedule. A rejected schedule may have helped one window.
+    Trust tested responses over generic assumptions. Check last_response:
+    - toward_medium: use remaining gap and observed progress; avoid overshooting.
+    - crossed_band: try an intermediate shift between the two tested quotes.
+    - away_from_medium or lost_medium: reconsider direction or back off; do not extrapolate.
+    - flat or same_shift: test a different quote, not a repeat of the failed schedule.
+    - entered_medium: consider retaining that useful quote while fixing losses elsewhere.
+    - unavailable: do not infer a response from invalid or missing data.
+    Only consider a more aggressive step when allow_larger_step is true (same non-Medium
+    level on consecutive trials: R0/R1 for R2, R1/R2 for R3). This is permission, not a command.
+    Protect existing Medium windows. Never repeat an entire rejected schedule. Briefly justify each revision.
+""").strip()
+
+PRICE_OUTPUT = dedent("""\
+    price_change_windows_3h: one item per pricing_windows_3h in original order.
+    Each item: window_start, window_end, suggested_price_shift_pct (JSON number), price_rationale.
+    Copy BOTH timestamps exactly, including window_end. Give one short reason per window.
+""").strip()
+
+GRID_OUTPUT = (
+    "window_assessments: in window order copy window_start, window_end, predicted_load_kwh "
+    "(sum_predicted_kwh), load_range_position_pct, grid_stress_level (load_stress_level); "
+    "add adjustment_needed (boolean) and a short reasoning_summary."
+)
+BEHAVIOR_OUTPUT = (
+    "demand_drivers: short strings. elasticity_factor: positive sensitivity estimate; higher means "
+    "a stronger expected response. window_elasticities: one item per window in order with exact "
+    "window_start, window_end and positive numeric elasticity_factor."
 )
 
-GRID_INSTRUCTIONS = dedent(f"""\
-    Phase A / Grid Analyst.
+GRID_INSTRUCTIONS = f"""Phase A / Grid Analyst.
+Identify the most reachable Medium entries and the Medium windows at risk from nearby changes.
+Use each signed gap to explain direction, priority or overshoot risk. Do not quote prices or change forecasts.
+Return JSON: reasoning_summary, adjustment_needed (any window outside Medium), confidence, window_assessments.
+{GRID_OUTPUT}"""
 
-    Task: assess the supplied charging-load forecast over the configured forecast horizon in Context.
+BEHAVIOR_INSTRUCTIONS = f"""Phase B / Behavioural Agent.
+Assess which windows can shift demand. Use available POI mix, charging patterns, weather,
+occupancy and time. Rain, congestion and site type are hypotheses, not fixed elasticity rules.
+Explain only supported differences; lower confidence when evidence is weak.
+Prefer observed trial responses over assumptions. Do not quote prices.
+Return JSON: reasoning_summary, demand_drivers, elasticity_factor, window_elasticities, confidence.
+{BEHAVIOR_OUTPUT}"""
 
-    The forecaster values are authoritative: assess them but do not replace them.
-    Return JSON with keys: reasoning_summary, adjustment_needed, confidence, window_assessments.
-    window_assessments must contain window_start, window_end, predicted_load_kwh, load_range_position_pct, grid_stress_level, adjustment_needed, reasoning_summary.
-    Use the supplied forecaster classification. {STRESS_GUIDE}
+ECONOMIST_ROLE = (
+    "Phase C / Market Economist. Choose a complete schedule using Grid priorities and "
+    "Behaviour sensitivity, checked against Context."
+)
+SINGLE_AGENT_ROLE = (
+    "Single pricing agent. Identify reachable Medium entries and protect current Medium windows. "
+    "Estimate sensitivity from available POIs, weather, occupancy and demand patterns, not category alone."
+)
+PRICE_KEYS = "Return JSON: reasoning_summary, price_rationale, price_change_windows_3h."
+SINGLE_KEYS = (
+    "Return JSON: reasoning_summary, window_assessments, demand_drivers, elasticity_factor, "
+    "window_elasticities, confidence, price_rationale, price_change_windows_3h."
+)
 
-    Never use forecast-period actual load, forecast-period errors, or evaluation labels.
-""").strip()
 
-BEHAVIOR_INSTRUCTIONS = dedent("""\
-    Phase B / Behavioural Agent.
+def _pricing_task(role: str, context: dict[str, Any], *, include_analysis: bool = False) -> str:
+    strategy = RETRY_POLICY if context.get("retry_feedback") else (
+        "First proposal: prefer 0 for Medium. For each non-Medium window choose a corrective "
+        "step based on its own load goal. Check every window before returning the schedule."
+    )
+    fields = (SINGLE_KEYS, GRID_OUTPUT, BEHAVIOR_OUTPUT) if include_analysis else (PRICE_KEYS,)
+    return "\n".join((role, QUOTE_POLICY, strategy, *fields, PRICE_OUTPUT))
 
-    Task: explain why demand looks this way over the configured forecast horizon in Context using POI mix, weather, temporal markers, hourly forecast data, 3-hour pricing windows, and the load shape. Also estimate a positive elasticity_factor for price response: higher means users are more willing to shift charging after a price increase. Rain and high occupancy should lower elasticity. Keep it specific and short.
 
-    Return JSON with keys: reasoning_summary, demand_drivers, elasticity_factor, window_elasticities, confidence.
-""").strip()
+REPAIR_INSTRUCTIONS = f"""Repair the previous pricing JSON, not a new pricing round.
+Correct the listed validation errors. Preserve already valid quotes and reasons.
+Return exactly as many items as context.pricing_windows_3h in the same order.
+Use the Expected window count and the exact context timestamps. On retries copy accepted_shift_pct
+for every window outside retry_feedback.
+Shifts are finite percentages >= -100 relative to original hourly energy prices.
+{PRICE_KEYS}
+{PRICE_OUTPUT}"""
 
-ECONOMIST_INSTRUCTIONS = dedent(f"""\
-    Phase C / Market Economist.
-
-    Task: prescribe energy-price shifts for the configured forecast horizon in Context using only forecast-derived information, prior agent conclusions, category, known service price, baseline energy price, each 3-hour window's predicted load_stress_level, and the behavioural elasticity estimate. Residential users are more price-sensitive; CBD and hub users are less price-sensitive. Adjust only energy price; service price remains unchanged.
-
-    {QUOTE_POLICY}
-
-    Do not use actual future load, actual future stress, forecast error, stress correctness, or any evaluation/ground-truth fields. Those fields are intentionally not provided to you.
-
-    Return JSON with keys: reasoning_summary, price_rationale, price_change_windows_3h.
-    price_change_windows_3h must contain one item for each context.pricing_windows_3h item, with keys: window_start, window_end, suggested_price_shift_pct, price_rationale.
-""").strip()
-
-SINGLE_AGENT_INSTRUCTIONS = dedent(f"""\
-    Single pricing agent.
-
-    Task: replace the separate Grid Analyst, Behavioural Agent, and Market Economist stages for the configured forecast horizon in Context. Use only forecast-derived information, category, known service price, baseline energy price, predicted 3-hour load_stress_level, weather, occupancy, and load shape. Estimate price-response elasticity and prescribe energy-price shifts for each 3-hour pricing window. Adjust only energy price; service price remains unchanged.
-
-    {QUOTE_POLICY}
-
-    Do not use actual future load, actual future stress, forecast error, stress correctness, or any evaluation/ground-truth fields. Those fields are intentionally not provided to you.
-
-    Return JSON with keys: reasoning_summary, window_assessments, demand_drivers, elasticity_factor, window_elasticities, confidence, price_rationale, price_change_windows_3h.
-    Use the supplied forecaster classification.
-    price_change_windows_3h must contain one item for each context.pricing_windows_3h item, with keys: window_start, window_end, suggested_price_shift_pct, price_rationale.
-""").strip()
-
-REPAIR_INSTRUCTIONS = dedent(f"""\
-    Repair the Market Economist JSON response. {QUOTE_POLICY}
-
-    The previous response failed schema validation. Return valid JSON only, with no markdown and no explanatory text. Correct the Validation errors listed below.
-
-    Required top-level keys:
-    reasoning_summary, price_rationale, price_change_windows_3h.
-
-    price_change_windows_3h must contain exactly as many items as context.pricing_windows_3h, one for each item in the same order. The Expected window count is supplied below.
-    Each item must contain: window_start, window_end, suggested_price_shift_pct, price_rationale.
-    Use the same window_start and window_end values from the context.
-""").strip()
-
-PRICE_RETRY_INSTRUCTIONS = dedent(f"""\
-    {QUOTE_POLICY}
-    Revise prices only for the failed windows listed in context.retry_feedback. Keep every
-    non-failed window's previous price unchanged (its accepted price). Use the accepted price, tested shifts,
-    price-conditioned forecast load, load-range position, stress, and failure reason.
-    Do not use actual future load or evaluation information. Final energy prices must
-    be non-negative.
-
-    Return JSON with keys: reasoning_summary, price_rationale, price_change_windows_3h. Return every pricing
-    window in original order. Each window requires window_start, window_end,
-    suggested_price_shift_pct, price_rationale.
-""").strip()
+DISCUSSION_TASKS = {
+    1: "Form an independent view from Context. Treat other agents' conclusions as hypotheses.",
+    2: "Challenge weak evidence, unexplained holds outside Medium and risks to existing Medium windows.",
+    3: "Resolve remaining disagreements using the objective. Do not change a good decision just to agree.",
+}
 
 
 def grid_prompt(context: dict[str, Any]) -> str:
@@ -202,7 +221,7 @@ def economist_prompt(
     behavior_report: dict[str, Any],
 ) -> str:
     return _context_prompt(
-        ECONOMIST_INSTRUCTIONS, compact_economist_context(context),
+        _pricing_task(ECONOMIST_ROLE, context), compact_economist_context(context),
         ("Grid report", grid_report), ("Behaviour report", behavior_report),
     )
 
@@ -216,16 +235,12 @@ def _discussion_prompt(
     previous_exchange: dict[str, Any] | None,
 ) -> str:
     # The round number must not interrupt the reusable instructions/context prefix.
-    collaboration = dedent("""\
-        Collaborative discussion, up to 3 rounds.
-        Treat other agents' outputs as advice, not ground truth. Use only the supplied,
-        no-leakage forecast context. Return structured reasoning summaries only, never
-        hidden chain-of-thought.
-        Also return agreements, disagreements, revisions_from_prior_round, and message_to_other_agents.
-
-        Previous round compact handoff contains only conclusion_summary,
-        disagreements, and key_decisions. Full prior Agent outputs are intentionally
-        omitted; do not ask for or reconstruct them.
+    collaboration = dedent(f"""\
+        Discussion is not a price trial. No new load forecast is produced between discussion turns.
+        {DISCUSSION_TASKS[discussion_round]}
+        If present, the previous handoff contains conclusion_summary, disagreements and key_decisions.
+        Also return agreements, disagreements, revisions_from_prior_round (arrays of short strings)
+        and message_to_other_agents (one short string). Identify affected windows, not generic consensus.
     """).strip()
     previous = previous_exchange or {"status": "No previous exchange; establish the round-1 position."}
     return _context_prompt(
@@ -242,9 +257,7 @@ def discussion_grid_prompt(
 ) -> str:
     return _discussion_prompt(
         GRID_INSTRUCTIONS,
-        "Review the previous Behavioural Agent and Market Economist conclusions, "
-        "identify agreements or disagreements that affect grid stress, and revise "
-        "your structured assessment when justified. Do not change the forecaster's numerical load values.",
+        "Check any proposed shift against the window's load goal and the risk of losing Medium.",
         agent_safe_context(context), discussion_round=discussion_round, previous_exchange=previous_exchange,
     )
 
@@ -258,8 +271,7 @@ def discussion_behavior_prompt(
 ) -> str:
     return _discussion_prompt(
         BEHAVIOR_INSTRUCTIONS,
-        "Review the previous Grid and Economist conclusions together with the current Grid report. "
-        "Reconcile demand drivers and elasticity estimates, and explain any revision.",
+        "Identify where behavioural assumptions support or contradict the proposed changes.",
         agent_safe_context(context), ("Grid report", grid_report),
         discussion_round=discussion_round, previous_exchange=previous_exchange,
     )
@@ -274,17 +286,17 @@ def discussion_economist_prompt(
     previous_exchange: dict[str, Any] | None,
 ) -> str:
     return _discussion_prompt(
-        ECONOMIST_INSTRUCTIONS,
-        "Review the previous round and the current Grid and Behavioural reports. "
-        "Resolve disagreements explicitly in the structured summary and revise the price schedule "
-        "when the shared evidence supports it. Preserve all required economist pricing keys.",
+        _pricing_task(ECONOMIST_ROLE, context),
+        "Return a complete, executable schedule on every turn. Address material objections window by window.",
         compact_economist_context(context), ("Grid report", grid_report), ("Behaviour report", behavior_report),
         discussion_round=discussion_round, previous_exchange=previous_exchange,
     )
 
 
 def single_agent_prompt(context: dict[str, Any]) -> str:
-    return _context_prompt(SINGLE_AGENT_INSTRUCTIONS, compact_economist_context(context))
+    inputs = compact_economist_context(context)
+    inputs.update({key: context[key] for key in ("profile", "hourly_shape") if key in context})
+    return _context_prompt(_pricing_task(SINGLE_AGENT_ROLE, context, include_analysis=True), inputs)
 
 
 def repair_economist_prompt(
@@ -314,60 +326,29 @@ def price_retry_prompt(
 ) -> str:
     role = "Single pricing agent" if single_agent else "Market Economist"
     return _context_prompt(
-        role + " retry.\n\n" + PRICE_RETRY_INSTRUCTIONS, agent_safe_context(context),
+        _pricing_task(f"{role} retry. Final energy prices must be non-negative.", context),
+        agent_safe_context(context),
         ("Grid report", grid_report), ("Behaviour report", behavior_report), ("Previous report", previous_report),
     )
 
 
 def compact_economist_context(context: dict[str, Any]) -> dict[str, Any]:
-    scalar_keys = [
-        "category",
-        "zone_id",
-        "forecast_origin",
-        "forecast_end",
-        "forecast_horizon_days",
-        "forecast_horizon_hours",
-        "forecast_total_kwh",
-        "forecast_peak_kwh",
-        "predicted_change_pct",
-        "grid_stress_level",
-        "capacity_kw_proxy",
-        "historical_min_load_3h_kwh",
-        "historical_max_load_3h_kwh",
-        "historical_load_range_3h_kwh",
-        "grid_stress_load_range_position_pct",
-        "extremely_low_low_threshold_pct",
-        "low_medium_threshold_pct",
-        "medium_high_threshold_pct",
-        "high_extremely_high_threshold_pct",
-        "load_3h_extremely_low_low_threshold_kwh",
-        "load_3h_low_medium_threshold_kwh",
-        "load_3h_medium_high_threshold_kwh",
-        "load_3h_high_extremely_high_threshold_kwh",
-        "zone_mean_energy_price",
-    ]
-    compact = {key: context.get(key) for key in scalar_keys if key in context}
+    compact = {key: context[key] for key in SHARED_KEYS if key in context}
     if "hourly_averages" in context:
-        compact["hourly_averages"] = forecast_only_hourly_averages(context.get("hourly_averages"))
+        compact["hourly_averages"] = forecast_only_hourly_averages(context["hourly_averages"])
     if "pricing_windows_3h" in context:
-        compact["pricing_windows_3h"] = forecast_only_pricing_windows(context.get("pricing_windows_3h"))
+        compact["pricing_windows_3h"] = forecast_only_pricing_windows(context["pricing_windows_3h"], context)
     if "retry_feedback" in context:
-        compact["retry_feedback"] = forecast_only_retry_feedback(context.get("retry_feedback"))
+        compact["retry_feedback"] = forecast_only_retry_feedback(context["retry_feedback"])
     return compact
 
 
 def agent_safe_context(context: dict[str, Any]) -> dict[str, Any]:
-    """Construct prompts from an allowlist instead of trying to block leakage names."""
-
-    safe = {key: context.get(key) for key in AGENT_CONTEXT_KEYS if key in context}
-    if "hourly_averages" in safe:
-        safe["hourly_averages"] = forecast_only_hourly_averages(safe["hourly_averages"])
-    if "pricing_windows_3h" in safe:
-        safe["pricing_windows_3h"] = forecast_only_pricing_windows(safe["pricing_windows_3h"])
+    """Allowlist forecast inputs. The role prompt, not legacy context instructions, defines the task."""
+    safe = compact_economist_context(context)
+    safe.update({key: context[key] for key in ANALYST_KEYS if key in context})
     if "hourly_forecast" in safe:
         safe["hourly_forecast"] = forecast_only_hourly_rows(safe["hourly_forecast"])
-    if "retry_feedback" in safe:
-        safe["retry_feedback"] = forecast_only_retry_feedback(safe["retry_feedback"])
     return safe
 
 
@@ -413,12 +394,21 @@ def forecast_only_retry_feedback(value: Any) -> list[dict[str, Any]]:
         "load_range_position_pct",
         "load_stress_level",
         "failure_reason",
+        "last_response",
     }
-    return [
-        {key: item.get(key) for key in allowed if key in item}
-        for item in value
-        if isinstance(item, dict)
-    ]
+    trial_fields = {"round", "shift_pct", "load_kwh", "level", "gap_kwh", "schedule_accepted"}
+    feedback = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        row = {key: item[key] for key in allowed if key in item}
+        if isinstance(item.get("trial_history"), list):
+            row["trial_history"] = [
+                {key: trial[key] for key in trial_fields if key in trial}
+                for trial in item["trial_history"] if isinstance(trial, dict)
+            ]
+        feedback.append(row)
+    return feedback
 
 
 def forecast_only_hourly_averages(value: Any) -> dict[str, Any]:
@@ -431,7 +421,31 @@ def forecast_only_hourly_averages(value: Any) -> dict[str, Any]:
     return {key: item for key, item in value.items() if key not in blocked}
 
 
-def forecast_only_pricing_windows(value: Any) -> list[dict[str, Any]]:
+def _load_goal(window: dict[str, Any], zone: dict[str, Any]) -> dict[str, Any]:
+    """Signed distance to the scoring boundary; the label resolves the exclusive upper edge."""
+    load = optional_float(window.get("sum_predicted_kwh"))
+    level = window.get("load_stress_level")
+    lower_key = "load_3h_low_medium_threshold_kwh"
+    upper_key = "load_3h_medium_high_threshold_kwh"
+    lower = optional_float(window.get(lower_key, zone.get(lower_key)))
+    upper = optional_float(window.get(upper_key, zone.get(upper_key)))
+    if load is None or lower is None or upper is None or level not in STRESS_LEVELS:
+        return {}
+    gap = medium_gap_kwh(load, lower, upper)
+    if level == MEDIUM_STRESS:
+        goal, change = "hold", 0.0
+    elif level in STRESS_LEVELS[:2]:
+        goal, change = "increase_to_lower_edge", gap
+    else:
+        goal, change = "decrease_below_upper_edge", -gap
+    return {
+        "load_goal": goal,
+        "required_load_change_kwh": round(change, 6) if change else 0.0,
+        "required_load_change_pct": round(100 * change / load, 4) if load > 0 else None,
+    }
+
+
+def forecast_only_pricing_windows(value: Any, zone: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
     allowed = {
@@ -455,29 +469,16 @@ def forecast_only_pricing_windows(value: Any) -> list[dict[str, Any]]:
         "stress_load_3h_kwh",
         "stress_source_file",
         "stress_window_hours",
-        "historical_min_load_3h_kwh",
-        "historical_max_load_3h_kwh",
-        "historical_load_range_3h_kwh",
         "load_range_position_pct",
-        "extremely_low_low_threshold_pct",
-        "low_medium_threshold_pct",
-        "medium_high_threshold_pct",
-        "high_extremely_high_threshold_pct",
-        "load_3h_extremely_low_low_threshold_kwh",
-        "load_3h_low_medium_threshold_kwh",
-        "load_3h_medium_high_threshold_kwh",
-        "load_3h_high_extremely_high_threshold_kwh",
-        "zone_mean_energy_price",
     }
     sanitized: list[dict[str, Any]] = []
     for item in value:
         if not isinstance(item, dict):
             continue
-        sanitized.append(
-            {
-                key: item.get(key)
-                for key in allowed
-                if key in item
-            }
-        )
+        row = {key: item[key] for key in allowed if key in item}
+        for key in ZONE_CONSTANTS:
+            if key in item and (key not in zone or item[key] != zone[key]):
+                row[key] = item[key]
+        row.update(_load_goal(item, zone))
+        sanitized.append(row)
     return sanitized

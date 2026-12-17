@@ -7,7 +7,7 @@ import pandas as pd
 
 from src.agents.reports import ECONOMIST_AGENT_OUTPUT_KEY
 from src.control.numbers import optional_float
-from src.control.policy import MEDIUM_STRESS, STRESS_LEVELS
+from src.control.policy import MEDIUM_STRESS, STRESS_LEVELS, medium_gap_kwh
 from src.control.pricing import final_price_action_label, window_key
 from src.control.windows import max_stress_level, optional_number
 from src.forecast.engine import daily_totals, pct_change
@@ -19,6 +19,54 @@ def _trial_level(window: dict[str, Any]) -> str | None:
     if window.get("price_valid") and optional_float(window.get("reforecast_load_kwh")) is not None and level in STRESS_LEVELS:
         return level
     return None
+
+
+def _trial_history(
+    original: dict[str, Any], previous_trial: dict | None, prior: dict, last_trial: dict, trial: dict,
+) -> list[dict[str, Any]]:
+    """R0 and the actual trials, including proposals rejected at schedule level."""
+    lower = optional_float(original.get("load_3h_low_medium_threshold_kwh"))
+    upper = optional_float(original.get("load_3h_medium_high_threshold_kwh"))
+
+    def entry(attempt, shift, load, level, accepted):
+        gap = None
+        if load is not None and lower is not None and upper is not None:
+            gap = round(medium_gap_kwh(load, lower, upper), 6)
+        return {
+            "round": attempt, "shift_pct": optional_float(shift), "load_kwh": load,
+            "level": level, "gap_kwh": gap, "schedule_accepted": accepted,
+        }
+
+    load = optional_float(original.get("sum_predicted_kwh"))
+    level = original.get("load_stress_level")
+    history = [entry(0, 0, load, level if load is not None and level in STRESS_LEVELS else None, True)]
+    for snapshot, window in ((previous_trial, prior), (last_trial, trial)):
+        if snapshot is None:
+            continue
+        level = _trial_level(window)
+        # An invalid proposal may still contain a fallback load. It is not response evidence.
+        load = optional_float(window.get("reforecast_load_kwh")) if level else None
+        history.append(entry(snapshot["attempt"], window.get("suggested_price_shift_pct"), load,
+                             level, snapshot["accepted"]))
+    return history
+
+
+def _response_to_last_trial(prior: dict, last: dict) -> str:
+    """Describe adjacent forecasts, not a causal estimate of this window's elasticity."""
+    if any(row["level"] is None or row["shift_pct"] is None for row in (prior, last)):
+        return "unavailable"
+    if last["level"] == MEDIUM_STRESS:
+        return "entered_medium"
+    if prior["level"] == MEDIUM_STRESS:
+        return "lost_medium"
+    if prior["shift_pct"] == last["shift_pct"]:
+        return "same_shift"
+    if (prior["level"] in STRESS_LEVELS[:2]) != (last["level"] in STRESS_LEVELS[:2]):
+        return "crossed_band"
+    delta = last["load_kwh"] - prior["load_kwh"]
+    if abs(delta) < 1e-6:
+        return "flat"
+    return "toward_medium" if (delta > 0) == (last["level"] in STRESS_LEVELS[:2]) else "away_from_medium"
 
 
 def build_retry_context(
@@ -59,19 +107,19 @@ def build_retry_context(
             key = window_key(original)
             trial = last_windows.get(key, {})
             prior = prior_windows.get(key, {})
-            # Compare consecutive tested schedules, even if the controller rolled back.
-            prior_level = original.get("load_stress_level") if attempt == 1 else _trial_level(prior)
-            if attempt == 1 and optional_float(original.get("sum_predicted_kwh")) is None:
-                prior_level = None
-            trial_level = _trial_level(trial)
+            history = _trial_history(original, previous_trial, prior, last_trial, trial)
+            previous, current = history[-2:]
+            prior_level, trial_level = previous["level"], current["level"]
             feedback.append(
                 {
                     "attempt": attempt,
                     "next_attempt": attempt + 1,
                     "prior_trial_level": prior_level,
                     "last_trial_level": trial_level,
-                    "prior_trial_shift_pct": 0.0 if attempt == 1 else prior.get("suggested_price_shift_pct"),
-                    "last_trial_shift_pct": trial.get("suggested_price_shift_pct"),
+                    "prior_trial_shift_pct": previous["shift_pct"],
+                    "last_trial_shift_pct": current["shift_pct"],
+                    "trial_history": history,
+                    "last_response": _response_to_last_trial(previous, current),
                     "allow_larger_step": trial_level is not None and trial_level != MEDIUM_STRESS
                                          and trial_level == prior_level,
                     "window_start": latest.get("window_start"),

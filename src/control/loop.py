@@ -14,7 +14,7 @@ from src.agents.usage import (
     cumulative_global_agent_usage,
     token_total_summary,
 )
-from src.config.agent import agent_chain_mode
+from src.config.agent import RulePriceLimit, agent_chain_mode
 from src.control.feedback import build_retry_context, merge_failed_window_revision
 from src.control.policy import STRESS_LEVELS
 from src.control.pricing import (
@@ -158,6 +158,7 @@ async def run_control_loop(
     forecast_parameters: dict[str, Any],
     scenario_artifacts: dict[str, NativeForecasterArtifact],
     agent_ablation: str | None = None,
+    rule_based_price_limit: RulePriceLimit | None = None,
 ) -> list[dict[str, Any]]:
     """Run at most three forecast-validated price proposals."""
 
@@ -191,7 +192,7 @@ async def run_control_loop(
             break
         revisions = await revise_control_reports(
             jobs, client=client, temperature=temperature, heuristic_source=heuristic_source, agent_mode=agent_mode,
-            agent_ablation=agent_ablation,
+            agent_ablation=agent_ablation, rule_based_price_limit=rule_based_price_limit,
         )
         revised = {str(report["zone_id"]): (report, keys) for report, keys in revisions}
         for zone, state in zones.items():
@@ -250,6 +251,7 @@ async def revise_control_reports(
     heuristic_source: str,
     agent_mode: str,
     agent_ablation: str | None = None,
+    rule_based_price_limit: RulePriceLimit | None = None,
 ) -> list[tuple[Report, WindowKeys]]:
     async def revise(
         context: dict[str, Any],
@@ -268,6 +270,7 @@ async def revise_control_reports(
                 heuristic_source=heuristic_source,
                 chain_mode=agent_chain_mode(agent_mode),
                 agent_ablation=agent_ablation,
+                rule_based_price_limit=rule_based_price_limit,
             )
         else:
             revision = await retry_zone_prices(

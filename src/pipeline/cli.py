@@ -202,7 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--agent-ablation", nargs="*", default=None,
-        help="Role groups for multi_agent_full_retry: economist_only, grid_economist, behavior_economist, full.",
+        help="Groups for multi_agent_full_retry: rule_based, economist_only, grid_economist, behavior_economist, full.",
     )
     parser.add_argument(
         "--diurnal-blend-alphas",
@@ -365,6 +365,7 @@ def _run_forecasts(
         experiment_zone_selection=run.experiment_zone_selection, experiment_zone_seed=run.experiment_zone_seed,
         forecast_starts=starts or _automatic_starts(run, common), forecast_models=models,
         experiment_seeds=seeds, agent_modes=modes, agent_ablation=ablations, diurnal_blend_alphas=alphas,
+        rule_based_price_limits=run.rule_based_price_limits,
     )
 
 

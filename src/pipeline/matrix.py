@@ -9,7 +9,9 @@ from typing import Any
 
 import pandas as pd
 
-from src.config.agent import ABLATION_MODE, normalize_agent_ablation, normalize_agent_mode
+from src.config.agent import (
+    ABLATION_MODE, RulePriceLimit, normalize_agent_ablation, normalize_agent_mode, normalize_rule_price_limits,
+)
 from src.config.run import (
     BACKEND_BLEND_PARAMETER_NAMES,
     BACKEND_PARAMETER_NAMES,
@@ -47,6 +49,7 @@ def run_experiment_matrix(
     experiment_seeds: Iterable[int] | None = None,
     agent_modes: Iterable[str] | None = None,
     agent_ablation: list[str] | None = None,
+    rule_based_price_limits: list[Any] | tuple[RulePriceLimit, ...] | None = None,
     diurnal_blend_alphas: Iterable[float] | None = None,
     experiment_name: str | None = None,
     max_dataset_errors: int = RunConfig.max_dataset_errors,
@@ -76,6 +79,11 @@ def run_experiment_matrix(
     starts = normalize_forecast_starts(forecast_starts)
     seeds = normalize_experiment_seeds(experiment_seeds)
     ablations = normalize_agent_ablation(agent_ablation) if matrix_stage != "forecaster" else None
+    variants = [
+        (group, limit)
+        for group in ablations or []
+        for limit in (normalize_rule_price_limits(rule_based_price_limits) if group == "rule_based" else (None,))
+    ]
     modes = normalize_agent_modes(
         agent_modes,
         pipeline_kwargs.get("agent_mode", ABLATION_MODE if ablations else RunConfig.agent_mode),
@@ -103,12 +111,12 @@ def run_experiment_matrix(
     output_dir.mkdir(parents=True, exist_ok=True)
     cases = _experiment_cases(
         output_dir, starts, model_blend_alphas, seeds, modes,
-        validation_bias=validation_bias, validation_days=validation_days, ablations=ablations,
+        validation_bias=validation_bias, validation_days=validation_days, variants=variants,
     )
     return _run_cases(
         cases, output_dir, experiment_name=normalize_experiment_name(experiment_name, default="experiment"),
         stage=matrix_stage, options=options, selection_artifacts=artifacts, max_errors=max_dataset_errors,
-        effective_days=effective_days, ablations=ablations,
+        effective_days=effective_days, ablation_count=len(variants),
     )
 
 
@@ -216,10 +224,12 @@ class ExperimentCase:
     run_dir: Path
     shared_dir: Path
     ablation: str | None = None
+    rule_limit: RulePriceLimit | None = None
 
     @property
     def result_dir(self) -> Path:
-        return self.run_dir / f"ablation_{self.ablation}" if self.ablation else self.run_dir
+        suffix = f"_{self.rule_limit.label}" if self.rule_limit else ""
+        return self.run_dir / f"ablation_{self.ablation}{suffix}" if self.ablation else self.run_dir
 
     def parameters(self, options: dict[str, Any], *, agent_only: bool, first: bool) -> dict[str, Any]:
         params = dict(
@@ -234,14 +244,17 @@ class ExperimentCase:
                 )
             if not params.get("agent_output_dir"):
                 params["agent_output_dir"] = self.result_dir / "agent"
-        if self.ablation:
+        if self.ablation and agent_only:
             params["agent_ablation"] = self.ablation
+            if self.rule_limit:
+                params["rule_based_price_limit"] = self.rule_limit
         return params
 
 
 def _experiment_cases(
     directory: Path, starts: list[str], blends: dict[str, list[float]], seeds: list[int | None],
-    modes: list[str], *, validation_bias: bool, validation_days: int, ablations: list[str] | None = None,
+    modes: list[str], *, validation_bias: bool, validation_days: int,
+    variants: list[tuple[str, RulePriceLimit | None]],
 ) -> Iterator[ExperimentCase]:
     for origin, backend, seed, mode in product(starts, blends, seeds, modes):
         shared = directory / forecast_start_slug(origin)
@@ -252,18 +265,18 @@ def _experiment_cases(
             run_dir = forecast_output_dir(
                 base, backend, blend, validation_bias=validation_bias, validation_days=validation_days,
             )
-            for group in ablations or [None]:
+            for group, limit in variants or [(None, None)]:
                 yield ExperimentCase(origin, backend, seed, mode, blend, base, run_dir,
-                                     shared / run_dir.relative_to(base), group)
+                                     shared / run_dir.relative_to(base), group, limit)
 
 
 def _run_cases(
     cases: Iterable[ExperimentCase], directory: Path, *, experiment_name: str, stage: str,
     options: dict[str, Any], selection_artifacts: dict[str, Path], max_errors: int, effective_days: int,
-    ablations: list[str] | None,
+    ablation_count: int,
 ) -> dict[str, Path]:
     runs_path = directory / "experiment_runs.csv"
-    tables = ExperimentTables(directory, include_price_ranges=stage in {"agent", "full"}, ablations=ablations)
+    tables = ExperimentTables(directory, include_price_ranges=stage in {"agent", "full"}, ablation_count=ablation_count)
     records = []
     errors = 0
     zones = options["zone_ids"]
@@ -275,6 +288,7 @@ def _run_cases(
             "agent_mode": case.mode, "validation_bias": bias, "validation_days": effective_days,
             "diurnal_blend_alpha": case.blend,
             **({"agent_ablation": case.ablation} if case.ablation else {}),
+            **({"rule_based_price_limit": case.rule_limit.label} if case.rule_limit else {}),
         }
         record = {
             "experiment_name": experiment_name, **metadata, "zone_count": len(zones), "zone_ids": ",".join(zones),
@@ -287,7 +301,6 @@ def _run_cases(
             # All role groups replay the same frozen forecast, never a sibling's price decisions.
             if case.ablation and stage == "full" and prepared_forecast != case.run_dir:
                 forecast = case.parameters(options, agent_only=False, first=index == 1)
-                forecast.pop("agent_ablation")
                 run_pipeline(**dict(forecast, pipeline_stage="forecaster"))
                 prepared_forecast = case.run_dir
             params = case.parameters(options, agent_only=stage == "agent" or bool(case.ablation), first=index == 1)

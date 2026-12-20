@@ -114,8 +114,11 @@ run:
     # - "single_agent_price_retry"
     # - "single_agent_full_retry"
   # For role ablation use only multi_agent_full_retry and select any subset:
-  # agent_ablation: [economist_only, grid_economist, behavior_economist, full]
+  # agent_ablation: [rule_based, economist_only, grid_economist, behavior_economist, full]
   agent_ablation: null
+  # Only rule_based runs once per entry. Number = +/- percent of original hourly energy price.
+  # Use [-10, 30] as one entry for asymmetric bounds. null = no extra limit (price >= 0).
+  rule_based_price_limits: [20, 30, 50, null]
 # TimesFM family: repository/covariates are shared; context_hours is for the base model only.
   timesfm_repo: "google/timesfm-2.5-200m-pytorch"
   timesfm_context_hours: 840

@@ -370,6 +370,7 @@ def normalize_agent_mode_list(value: Any) -> list[str] | None:
 
 ABLATION_MODE = "multi_agent_full_retry"
 ABLATION_ROLES = {
+    "rule_based": (),
     "economist_only": ("economist",),
     "grid_economist": ("grid", "economist"),
     "behavior_economist": ("behavior", "economist"),
@@ -378,8 +379,60 @@ ABLATION_ROLES = {
 
 
 def normalize_agent_ablation(value: Any) -> list[str] | None:
-    groups = normalize_typed_list(value, str.lower)
+    groups = normalize_typed_list(value, lambda name: "rule_based" if name.lower() == "rule_base" else name.lower())
     for group in groups or []:
         if group not in ABLATION_ROLES:
             raise ValueError(f"Unknown run.agent_ablation {group!r}; choose from {', '.join(ABLATION_ROLES)}")
     return groups
+
+
+@dataclass(frozen=True)
+class RulePriceLimit:
+    """Percentage points relative to the original hourly energy price. R0 must remain feasible."""
+
+    lower: float = -100.0
+    upper: float | None = None
+
+    def __post_init__(self) -> None:
+        def valid(number: Any) -> bool:
+            return type(number) in (int, float) and math.isfinite(number)
+
+        if not (valid(self.lower) and -100 <= self.lower <= 0 and
+                (self.upper is None or (valid(self.upper) and self.upper >= 0))):
+            raise ValueError("run.rule_based_price_limits requires finite bounds: -100 <= lower <= 0 <= upper")
+
+    def clip(self, shift: float) -> float:
+        return max(self.lower, shift if self.upper is None else min(self.upper, shift))
+
+    @property
+    def label(self) -> str:
+        def number(value: float) -> str:
+            return str(float(value or 0)).removesuffix(".0")
+
+        if self.upper is None:
+            return "unlimited" if self.lower == -100 else f"{number(self.lower)}_to_unlimited"
+        if self.lower == -self.upper:
+            return f"{number(self.upper)}pct"
+        return f"{number(self.lower)}_to_{number(self.upper)}pct"
+
+
+def normalize_rule_price_limits(value: Any) -> tuple[RulePriceLimit, ...]:
+    if value is None:
+        return (RulePriceLimit(),)
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ValueError("run.rule_based_price_limits must be a non-empty list, e.g. [20, 30, 50, null]")
+    limits = []
+    for item in value:
+        if isinstance(item, RulePriceLimit):
+            limit = item
+        elif item is None:
+            limit = RulePriceLimit()
+        elif type(item) in (int, float):
+            limit = RulePriceLimit(max(-100, -item), item)
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            lower, upper = item
+            limit = RulePriceLimit(-100 if lower is None else lower, upper)
+        else:
+            raise ValueError(f"Invalid run.rule_based_price_limits entry: {item!r}; use a number, [lower, upper] or null")
+        limits.append(limit)
+    return tuple(dict.fromkeys(limits))

@@ -175,11 +175,14 @@ def evaluate_agent(
         })
     mode = control_result.get("agent_mode")
     group = control_result.get("agent_ablation")
+    limit = control_result.get("rule_based_price_limit")
+    method = f"{mode}__{group}" if group else mode
     analysis = {
         "backend": control_result.get("backend"),
         # Comparisons, window and usage tables all use agent_mode as their method identity.
-        "agent_mode": f"{mode}__{group}" if group else mode,
+        "agent_mode": f"{method}_{limit}" if limit else method,
         **({"agent_ablation": group} if group else {}),
+        **({"rule_based_price_limit": limit} if limit else {}),
         "forecast_origin": control_result.get("forecast_origin"),
         "first_success": _all_success([z["first_success"] for z in zones]),
         "final_success": _status(control_result.get("status")),
@@ -396,6 +399,7 @@ def _evaluate_inputs(inputs: Mapping[str, Path | str], *, analyzer: AgentAnalyze
                 meta = {"batch": label, **dataset_metadata((context or {}).get("manifest", {}), raw),
                         "backend": raw.get("backend"), "agent_mode": analysis["agent_mode"],
                         **({"agent_ablation": raw["agent_ablation"]} if raw.get("agent_ablation") else {}),
+                        **({"rule_based_price_limit": raw["rule_based_price_limit"]} if raw.get("rule_based_price_limit") else {}),
                         "forecast_origin": timestamp(raw.get("forecast_origin")),
                         "run_id": f"{label}/{path.relative_to(root)}" if multiple else str(path.relative_to(root))}
                 analysis.update(meta)

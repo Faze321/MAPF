@@ -77,6 +77,8 @@ def write_agent_outputs(
     group = (manifest or {}).get("agent_ablation")
     if group:
         trace.insert(0, "agent_ablation", group)
+    if manifest and "rule_based_price_limit" in manifest:
+        trace.insert(1, "rule_based_price_limit", manifest["rule_based_price_limit"])
     trace.to_csv(trace_csv, index=False)
     trace_json.write_text(json.dumps(trace_reports, indent=2, ensure_ascii=False), encoding="utf-8")
     trace_md.write_text(markdown_table(trace), encoding="utf-8")
@@ -368,8 +370,9 @@ def write_control_outputs(
         for round_usage in global_round_usage
     ]
     global_status = "success" if zones and all(z["status"] == "success" for z in zones) else "fail"
-    ablation = {key: metadata[key] for key in ("agent_ablation", "agent_roles") if key in metadata}
-    tag = {"agent_ablation": metadata["agent_ablation"]} if metadata.get("agent_ablation") else {}
+    tag = {key: metadata[key] for key in ("agent_ablation", "rule_based_price_limit") if metadata.get(key)}
+    ablation = {key: metadata[key] for key in ("agent_roles", "rule_price_lower_pct", "rule_price_upper_pct")
+                if key in metadata}
     if tag:
         for rows in (final_rows, attempt_rows, step_token_rows, global_usage_rows, zone_usage_rows):
             for row in rows:
@@ -383,6 +386,7 @@ def write_control_outputs(
         **{key: metadata[key] for key in ("validation_bias", "validation_days") if key in metadata},
         "backend": backend,
         "agent_mode": agent_mode,
+        **tag,
         **ablation,
         "dataset_fingerprint": metadata.get("dataset_fingerprint"),
         "cache_keys": metadata.get("cache_keys") or {},

@@ -3,8 +3,9 @@ from __future__ import annotations
 from typing import Any
 
 from src.agents.validation import has_text, model_response_failed, validate_economist_report
+from src.config.agent import RulePriceLimit
 from src.control.numbers import as_float, optional_float
-from src.control.pricing import window_key
+from src.control.pricing import final_price_action_label, window_key
 from src.control.policy import (
     EXTREMELY_HIGH_STRESS,
     EXTREMELY_LOW_STRESS,
@@ -129,12 +130,17 @@ def heuristic_behavior(context: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def heuristic_economist(context: dict[str, Any], grid: dict[str, Any]) -> dict[str, Any]:
+def heuristic_economist(
+    context: dict[str, Any], grid: dict[str, Any], *, price_limit: RulePriceLimit | None = None,
+) -> dict[str, Any]:
     category = context["category"]
     stress = grid["grid_stress_level"]
     change = float(grid["predicted_change_pct"])
     shift, label = base_price_shift(stress, category, change)
-    window_shifts = build_heuristic_price_windows(context, grid)
+    if price_limit and price_limit.clip(shift) != shift:
+        shift = price_limit.clip(shift)
+        label = final_price_action_label(shift)
+    window_shifts = build_heuristic_price_windows(context, grid, price_limit=price_limit)
     return {
         "suggested_price_shift_pct": shift,
         "action_label": label,
@@ -200,6 +206,8 @@ def base_price_shift(stress: str, category: str, change: float) -> tuple[int, st
 def build_heuristic_price_windows(
     context: dict[str, Any],
     grid: dict[str, Any],
+    *,
+    price_limit: RulePriceLimit | None = None,
 ) -> list[dict[str, Any]]:
     windows = context.get("pricing_windows_3h") or []
     averages = context.get("hourly_averages") or {}
@@ -237,6 +245,12 @@ def build_heuristic_price_windows(
         shift = round(shift, 2)
         if "retry_feedback" in context and not retry:
             shift = optional_float(window.get("accepted_shift_pct")) or 0.0
+        elif price_limit is not None:
+            # Bound the entire shift from R0, including any R2/R3 escalation.
+            requested = shift
+            shift = price_limit.clip(requested)
+            if shift != requested:
+                step_reason += f" Rule limit clipped the shift from {requested:+g}% to {shift:+g}%."
         if shift > 0:
             label = "Raise energy price"
         elif shift < 0:

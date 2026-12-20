@@ -5,7 +5,10 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from src.config.agent import ABLATION_MODE, normalize_agent_ablation, normalize_agent_mode, normalize_agent_mode_list
+from src.config.agent import (
+    ABLATION_MODE, RulePriceLimit, normalize_agent_ablation, normalize_agent_mode, normalize_agent_mode_list,
+    normalize_rule_price_limits,
+)
 from src.config.training import FORECAST_BACKENDS, RETIRED_LORA_SWITCHES, TRAINING_PARAMETER_NAMES
 from src.config.values import (
     dataset_path_key,
@@ -139,6 +142,7 @@ class RunConfig:
     agent_mode: str = "multi_agent_economist_retry"
     agent_modes: list[str] | None = None
     agent_ablation: list[str] | None = None
+    rule_based_price_limits: tuple[RulePriceLimit, ...] = (RulePriceLimit(),)
     diurnal_blend_alphas: list[float] | None = None
     timesfm_diurnal_blend_alphas: list[float] | None = None
     timesfm_lora_diurnal_blend_alphas: list[float] | None = None
@@ -247,6 +251,7 @@ class RunConfig:
                                             (ABLATION_MODE if agent_ablation else None)),
             agent_modes=agent_modes,
             agent_ablation=agent_ablation,
+            rule_based_price_limits=normalize_rule_price_limits(settings.get("rule_based_price_limits")),
             diurnal_blend_alphas=diurnal_blend_alphas,
             **{name: normalize_float_list(settings.get(name)) for name in BACKEND_BLEND_PARAMETER_NAMES},
             timesfm_repo=optional_str(settings.get("timesfm_repo"))

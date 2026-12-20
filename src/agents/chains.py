@@ -22,7 +22,7 @@ from src.agents.rules import (
     merge_grid_fallback,
 )
 from src.agents.usage import summarize_agent_call_usage
-from src.config.agent import ABLATION_ROLES
+from src.config.agent import ABLATION_ROLES, RulePriceLimit
 
 
 async def run_zone_chain(
@@ -33,10 +33,16 @@ async def run_zone_chain(
     heuristic_source: str = "dry-run",
     chain_mode: str = "multi_agent",
     agent_ablation: str | None = None,
+    rule_based_price_limit: RulePriceLimit | None = None,
 ) -> dict[str, Any]:
     if agent_ablation and chain_mode != "multi_agent":
         raise ValueError("Role ablation requires the sequential multi-agent chain")
     roles = ABLATION_ROLES[agent_ablation or "full"]
+    if agent_ablation == "rule_based":
+        if client is not None:
+            raise ValueError("rule_based cannot use an LLM client")
+        quote = heuristic_economist(context, context, price_limit=rule_based_price_limit)
+        return combine_reports(context, {}, {}, quote, source="rule_based")
     if client is None:
         if chain_mode == "multi_agent_discussion":
             return heuristic_discussion_zone_chain(
@@ -158,6 +164,7 @@ async def run_all_zone_chains(
     heuristic_source: str = "dry-run",
     chain_mode: str = "multi_agent",
     agent_ablation: str | None = None,
+    rule_based_price_limit: RulePriceLimit | None = None,
 ) -> list[dict[str, Any]]:
     tasks = [
         run_zone_chain(
@@ -167,6 +174,7 @@ async def run_all_zone_chains(
             heuristic_source=heuristic_source,
             chain_mode=chain_mode,
             agent_ablation=agent_ablation,
+            rule_based_price_limit=rule_based_price_limit,
         )
         for context in contexts
     ]

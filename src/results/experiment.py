@@ -14,7 +14,7 @@ EXPERIMENT_TABLES = (
     "control_attempt_trace",
 )
 GROUP_COLUMNS = ["backend", "agent_mode", "diurnal_blend_alpha", "validation_bias", "validation_days"]
-ABLATION_COLUMNS = [*GROUP_COLUMNS, "agent_ablation"]
+ABLATION_COLUMNS = [*GROUP_COLUMNS, "agent_ablation", "rule_based_price_limit"]
 STAT_COLUMNS = ["metric", "n", "mean", "std", "sem", "min", "max"]
 SUMMARY_COLUMNS = [*GROUP_COLUMNS, *STAT_COLUMNS]
 SUMMARY_METRICS = {
@@ -31,11 +31,11 @@ SUMMARY_METRICS = {
 class ExperimentTables:
     """Collect one complete run at a time and write dataset-level reports."""
 
-    def __init__(self, directory: Path, *, include_price_ranges: bool, ablations: list[str] | None = None):
+    def __init__(self, directory: Path, *, include_price_ranges: bool, ablation_count: int = 0):
         self.directory = directory
-        self.ablations = ablations
+        self.ablation_count = ablation_count
         names = EXPERIMENT_TABLES + (PRICE_RANGE_TABLES if include_price_ranges else ())
-        if ablations:
+        if ablation_count:
             names += ("control_final_windows",)
         self.frames: dict[str, list[pd.DataFrame]] = {name: [] for name in names}
 
@@ -62,7 +62,7 @@ class ExperimentTables:
                 label, metrics = SUMMARY_METRICS[name]
                 summaries[label] = _numeric_summary(frame, metrics)
             if name == "control_final_windows":
-                summaries["agent_ablation"] = _ablation_summary(frame, self.ablations)
+                summaries["agent_ablation"] = _ablation_summary(frame, self.ablation_count)
 
         summaries["decision_quality"] = _decision_summary(summaries["price"], summaries["rationale"])
         for label, summary in summaries.items():
@@ -72,19 +72,22 @@ class ExperimentTables:
         return paths
 
 
-def _ablation_summary(frame: pd.DataFrame, groups: list[str]) -> pd.DataFrame:
+def _ablation_summary(frame: pd.DataFrame, ablation_count: int) -> pd.DataFrame:
     """Count only paired windows; a failed run in one arm cannot improve another arm's cohort."""
-    columns = [*ABLATION_COLUMNS, "matched_windows", "excluded_unpaired_windows", "initial_medium",
+    dimensions = [*GROUP_COLUMNS, "agent_ablation"]
+    if "rule_based_price_limit" in frame:
+        dimensions.append("rule_based_price_limit")
+    columns = [*dimensions, "matched_windows", "excluded_unpaired_windows", "initial_medium",
                "final_medium", "recovered", "lost", "net_gain", "recovery_rate_pct", "final_medium_rate_pct"]
     if frame.empty:
         return pd.DataFrame(columns=columns)
     identity = [*GROUP_COLUMNS, "forecast_origin", "experiment_seed", "zone_id", "window_start", "window_end"]
-    peers = frame.groupby(identity, dropna=False)
-    paired = (peers["agent_ablation"].transform("nunique") == len(groups)) & (
-        peers["agent_ablation"].transform("size") == len(groups)
-    )
+    # Each limit is a distinct arm; LLM arms have no limit and occur just once.
+    arms = frame.groupby(dimensions, dropna=False, sort=False)
+    peers = arms.ngroup().groupby([frame[key] for key in identity], dropna=False)
+    paired = (peers.transform("nunique") == ablation_count) & (peers.transform("size") == ablation_count)
     rows = []
-    for key, arm in frame.groupby(ABLATION_COLUMNS, dropna=False, sort=False):
+    for key, arm in arms:
         data = arm.loc[paired.loc[arm.index]]
         initial = data["load_stress_level"].eq(MEDIUM_STRESS)
         final = data["control_success"].eq(True)
@@ -92,7 +95,7 @@ def _ablation_summary(frame: pd.DataFrame, groups: list[str]) -> pd.DataFrame:
         lost = int((initial & ~final).sum())
         eligible = int((~initial).sum())
         rows.append({
-            **dict(zip(ABLATION_COLUMNS, key)), "matched_windows": len(data),
+            **dict(zip(dimensions, key)), "matched_windows": len(data),
             "excluded_unpaired_windows": len(arm) - len(data),
             "initial_medium": int(initial.sum()), "final_medium": int(final.sum()),
             "recovered": recovered, "lost": lost, "net_gain": recovered - lost,

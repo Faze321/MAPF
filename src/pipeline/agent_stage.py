@@ -9,7 +9,7 @@ import pandas as pd
 
 from src.agents.chains import run_all_zone_chains
 from src.agents.client import AgentChatClient
-from src.config.agent import ABLATION_ROLES, AgentConfig, agent_chain_mode
+from src.config.agent import ABLATION_ROLES, AgentConfig, RulePriceLimit, agent_chain_mode
 from src.config.run import VALIDATION_BIAS_DAYS
 from src.control.loop import run_control_loop
 from src.data.profiles import PipelineData
@@ -39,6 +39,7 @@ class AgentStage:
     dry_run: bool
     precomputed_window_data: Path | str | None
     agent_ablation: str | None = None
+    rule_based_price_limit: RulePriceLimit | None = None
 
     @property
     def backend(self) -> str:
@@ -64,6 +65,10 @@ class AgentStage:
             if self.agent_ablation:
                 manifest["agent_ablation"] = self.agent_ablation
                 manifest["agent_roles"] = list(ABLATION_ROLES[self.agent_ablation])
+            if self.rule_based_price_limit:
+                manifest["rule_based_price_limit"] = self.rule_based_price_limit.label
+                manifest["rule_price_lower_pct"] = self.rule_based_price_limit.lower
+                manifest["rule_price_upper_pct"] = self.rule_based_price_limit.upper
             if metrics:
                 manifest["sglang_metrics"] = {
                     "scope": "server",
@@ -109,7 +114,7 @@ class AgentStage:
         client = None
         try:
             with stage_errors("agent_chain"):
-                if not self.dry_run:
+                if not self.dry_run and self.agent_ablation != "rule_based":
                     config = AgentConfig.from_file(self.config_path, model=self.model, agent_mode=self.agent_mode)
                     if not config.client_api_key:
                         raise RuntimeError(f"agent.{config.profile}.api_key is required in config.yaml, or pass --dry-run")
@@ -124,12 +129,12 @@ class AgentStage:
                     })
                 proposals = await run_all_zone_chains(
                     contexts, client=client, temperature=self.temperature, heuristic_source=source, chain_mode=chain_mode,
-                    agent_ablation=self.agent_ablation,
+                    agent_ablation=self.agent_ablation, rule_based_price_limit=self.rule_based_price_limit,
                 )
             with stage_errors("price_conditioned_forecast"):
                 reports = await run_control_loop(
                     reports=proposals, contexts=contexts, client=client, heuristic_source=source,
-                    agent_ablation=self.agent_ablation,
+                    agent_ablation=self.agent_ablation, rule_based_price_limit=self.rule_based_price_limit,
                     agent_mode=self.agent_mode, temperature=self.temperature, pipeline_data=self.data,
                     zone_load_thresholds=self.thresholds, price_change_reference=self.data.price_change_reference,
                     forecast_parameters=self.bundle.forecast_parameters, scenario_artifacts=self.bundle.scenario_artifacts,
@@ -138,4 +143,11 @@ class AgentStage:
             # Close the transport on the loop that created it, even when a retry fails.
             if client is not None:
                 await client.aclose()
+        if self.agent_ablation == "rule_based":
+            for report in reports:
+                report["pricing_policy"] = "rule_based"
+                report["rule_output"] = report.pop("economist_output", {})
+                report["economist_reasoning_summary"] = ""
+                for trial in report["control_attempt_trace"]:
+                    trial["economist_reasoning_summary"] = ""
         return reports, client.metrics_outputs if client is not None else {}
